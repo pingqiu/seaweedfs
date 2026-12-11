@@ -12,6 +12,10 @@ container a plain disk over NVMe/TCP or iSCSI, and it runs that disk in one of t
 Status: Beta (v1.1.x). The local mode is supported within the Beta; the replicated mode is a preview. No production
 guarantees yet.
 
+> **Before you rely on it:** a flush in the local mode means the data is on the local drive, not in SeaweedFS. If
+> the machine is lost, you get the volume back as of its last successful save. The replicated mode has known
+> correctness limits. Run it on a trusted network; see [status and limits](#status-and-limits).
+
 [Why](#why-seaweed-block) · [Architecture](#architecture-two-modes) · [Features](#features) ·
 [Quick run](#quick-run-what-starts-and-how-it-works) · [Status and limits](#status-and-limits) ·
 [Learn more](#learn-more)
@@ -32,6 +36,24 @@ Other workloads want online copies on other machines and a takeover when one fai
 with no SeaweedFS involved.
 
 Both modes use the same programs, the same control plane and the same tools.
+
+A guest uses an ordinary file system such as ext4 on the volume; nothing Seaweed-specific runs inside it.
+Seaweed Block keeps a disk's state, not a whole sandbox: a VM's memory, its running processes and its network
+connections belong to the runtime. A saved volume holds what was on the disk at that moment, so an application
+restarted from it recovers the way it would after a crash.
+
+### What you can do with it
+
+| You want to | How |
+|---|---|
+| Keep an agent's repository, dependencies and build caches across sessions | Give the sandbox a volume; save at the end of each task |
+| Start from a prepared environment | Set it up once, take a snapshot, restore the snapshot into a new volume |
+| Free the compute and keep the work | Stop the volume (`sw-block volume stop` saves it); start it later, on this or another machine |
+| Move a workspace to another machine | A planned move saves the volume and starts it on the new machine, which fetches chunks as it reads them |
+| Survive the loss of a machine | Start the volume elsewhere from its last save |
+| Run a database or any program that expects a disk | Use the volume like a local disk, within the save and recovery limits below |
+
+Templates and instant fork are not in v1.1.x.
 
 ## Architecture: two modes
 
@@ -104,9 +126,17 @@ The two modes cannot be combined on one volume in v1.1.x.
 Common to both: NVMe/TCP and iSCSI, and one writer per volume enforced by `blockmaster`. Local volumes go up to
 1 TiB. A Kubernetes CSI driver is in alpha.
 
-Saves in the local mode happen when you ask (`sw-block ops chunk cut`), when you stop a volume with
-`sw-block volume stop`, once a day with the default daily snapshot, and on a timer if you turn one on (every 5
-minutes or more; off by default). An agent should save at its task boundaries.
+Saves in the local mode happen:
+
+| When | How |
+|---|---|
+| You ask | `sw-block ops chunk cut` |
+| You stop the volume | `sw-block volume stop` |
+| Once a day | The default daily snapshot (`mini` turns it off) |
+| On a timer | If you turn one on: every 5 minutes or more; off by default |
+
+A timer is not a promise of how much you can lose: a save can be delayed or fail. Save at the points that matter,
+such as an agent's task boundaries, and check that the save succeeded.
 
 ## Quick run: what starts and how it works
 
@@ -169,12 +199,14 @@ To start again on the same directory, add `--reuse`; or use a new `--dir`.
 
 ```bash
 sudo nvme list
+lsblk -o NAME,SIZE,MODEL,FSTYPE,MOUNTPOINTS
 ```
 
 A new device appears with the model `SeaweedFS V3 BlockVol`. Note its name, for example `/dev/nvme1n1`. Your
 machine's NVMe client is now talking to `blockvolume` over loopback.
 
 **5. Use it like any disk.** Set `DEV` to that device and check it twice: `mkfs` erases the device you give it.
+Never run it on a volume you restored; that erases the restored data.
 
 ```bash
 DEV=                                          # the new device from step 4, for example /dev/nvme1n1
@@ -185,7 +217,7 @@ cat /mnt/v1/hello.txt
 ```
 
 `mkfs.ext4` makes a file system of about 256 MiB, and `cat` prints `hello`. The write went to `blockvolume`'s
-write-ahead log on this machine's drive.
+write-ahead log on this machine's drive; it is not in SeaweedFS yet.
 
 **6. Save it.** Run the snapshot command that `mini` printed. It answers with JSON and exit status 0: the changed
 chunks of `v1` are now in the trial's SeaweedFS, under the snapshot's name. In this trial that is the only save;
@@ -225,7 +257,14 @@ Replicated mode (preview):
   hold a mix of old and new writes; nothing detects this, and a later failover to it serves that data.
 - Do not use replicated volumes for data you cannot lose.
 
-Both: one `blockmaster` per cluster, without high availability. Local volumes go up to 1 TiB.
+Both: one `blockmaster` per cluster, without high availability. If it is down long enough for a volume's lease
+to expire, that volume stops serving until `blockmaster` is back. Local volumes go up to 1 TiB.
+
+Security: `blockmaster`'s control API authenticates callers with mutual TLS when you configure it; without it, it
+accepts only loopback connections. Nothing else is encrypted, and only the iSCSI target authenticates clients
+(CHAP). The NVMe/TCP target, the volume host's status endpoints, the replication channel and the connection to
+SeaweedFS have no authentication, and anyone who can reach the filer can read or change volume data. Keep these
+on a trusted network that sandboxed workloads cannot reach ([details](docs/operations-manual.md)).
 
 Everything each release supports: [capabilities](docs/releases/capabilities.md) and
 [release notes](docs/releases/README.md). Use tagged releases only.
