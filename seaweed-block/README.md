@@ -1,78 +1,119 @@
 # Seaweed Block
 
-Seaweed Block gives each VM, sandbox or container its own disk. The disk sits on the local drive of the machine
-that uses it, so it is fast. Its contents are saved to a SeaweedFS cluster, so a disk can be restored or moved to
-another machine. SeaweedFS is an open-source distributed store for files and objects, with an S3 API.
+Seaweed Block is block storage for [SeaweedFS](https://github.com/seaweedfs/seaweedfs). It gives a VM, sandbox or
+container a plain disk over NVMe/TCP or iSCSI, and it runs that disk in one of two modes:
 
-Status: Beta (v1.1.x). Use it for trials and test workloads; no production guarantees yet.
+- **Local, checkpointed.** The disk lives on the drive of the machine that uses it, so reads and writes stay local.
+  The parts that changed are saved to your SeaweedFS in the background, so the disk can be snapshotted, restored and
+  moved to another machine. This is the mode for agent sandboxes and workspaces.
+- **Network-native, replicated.** Every write is copied from a primary to replicas on other machines, in the style
+  of DRBD. If the primary's machine is lost, a replica can take over.
 
-[What it solves](#what-problem-does-it-solve) · [How it works](#how-it-works) · [Try it](#try-it-step-by-step) ·
-[Is it right for you?](#is-it-right-for-you) · [Limits](#limits) · [Learn more](#learn-more)
+Status: Beta (v1.1.x). The local mode is supported within the Beta; the replicated mode is a preview. No production
+guarantees yet.
 
-## What problem does it solve?
+[Why](#why-seaweed-block) · [Architecture](#architecture-two-modes) · [Features](#features) ·
+[Quick run](#quick-run-what-starts-and-how-it-works) · [Status and limits](#status-and-limits) ·
+[Learn more](#learn-more)
 
-A block device is a raw disk. The operating system formats it with a file system such as ext4 and keeps files on
-it. VMs, containers and databases all expect a disk like this.
+## Why Seaweed Block
 
-There are two usual ways to give a VM or a sandbox a disk. A local disk on the machine is fast, but its contents
-are lost with the machine, and the disk cannot follow the work elsewhere. A network disk, such as a cloud volume
-or a Ceph RBD image, survives the machine, but every read and write goes over the network.
+A block device is a raw disk: the operating system puts a file system such as ext4 on it and keeps files there.
+VMs, containers and databases all expect one.
 
-Some workloads need both properties. An AI agent's sandbox, for example, should run at local speed, and its files
-should still exist after the machine is gone.
+The usual choices each give up something. A local disk is fast, but its data is gone with the machine and cannot
+follow the work elsewhere. A network disk survives the machine, but every read and write crosses the network.
 
-Seaweed Block keeps the disk on the local drive, so reads and writes stay on the machine. When you save, it
-uploads the parts of the disk that changed since the last save to SeaweedFS. A save with a name is a snapshot.
-From snapshots you can restore a disk on another machine, and a saved disk can be moved between machines. We call
-this the checkpointed mode; it is the mode this Beta supports.
+We started from AI agents. An agent's sandbox should run at local-disk speed, and its repository, dependencies and
+build caches should still be there after the sandbox, or the whole machine, is gone. The local mode does that: the
+disk is local, and its state is carried by SeaweedFS.
 
-It suits agent sandboxes, development and CI workspaces, and microVMs: disks of up to 1 TiB, used by one machine at
-a time. It does not suit three needs today: a disk larger than 1 TiB, a disk shared with programs on other
-machines, and automatic failover. If you need large shared disks (LUNs) with failover, use an established
-replicated block storage system for them, and SeaweedFS, through its S3 API, for objects and for backups.
+Other workloads want online copies on other machines and a takeover when one fails. The replicated mode does that,
+with no SeaweedFS involved.
 
-## How it works
+Both modes use the same programs, the same control plane and the same tools.
+
+## Architecture: two modes
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seaweed-block-mode-overview-dark.svg">
+  <img src="docs/assets/seaweed-block-mode-overview-light.svg" alt="Seaweed Block in two modes. One blockmaster per cluster issues epochs and leases and decides failover; the sw-block CLI talks to it. Left, checkpointed local block (supported): on a host, the guest writes over NVMe/TCP or iSCSI to blockvolume, which completes write and fsync on its local write-ahead log (later flushed to its extent) and checkpoints the changed 4 MiB chunks to SeaweedFS in the background. Right, replicated network block (preview): the guest writes to the primary blockvolume, which sends every write to replica blockvolumes on other hosts; SeaweedFS is not used." width="100%">
+</picture>
+
+Four programs make up the system:
+
+| Program | What it does | Where it runs |
+|---|---|---|
+| `blockvolume` | Serves one disk (one volume) to its guest over NVMe/TCP or iSCSI, from a write-ahead log and an extent on the local drive. | On the machine where the guest runs; one process per volume, or per replica |
+| `blockmaster` | The control plane: decides which process may write each volume (epochs and leases), where volumes are placed, and when to fail over. | One per cluster |
+| SeaweedFS (`weed master`, `weed volume`, `weed filer`) | Stores the saved chunks of every volume and the record of each volume's latest save. Used by the local mode only. | Your SeaweedFS cluster |
+| `sw-block` | The command-line tool: start, stop, save, snapshot, restore and move volumes. | Wherever you work |
+
+`blockvolume` is an ordinary program, not a kernel driver. The machine's own NVMe/TCP or iSCSI client connects to it
+and shows the volume as a normal device, such as `/dev/nvme1n1`, so a VM or container needs no special driver.
+
+Only one process may write a volume at a time. `blockmaster` gives it a numbered, time-limited permission; when the
+volume moves or fails over, the new writer gets a higher number and the old one is refused.
+
+### How a write flows in the local mode
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seaweed-block-mode-checkpointed-dark.svg">
-  <img src="docs/assets/seaweed-block-mode-checkpointed-light.svg" alt="The guest writes to blockvolume on the same machine, which keeps the disk on the local drive and saves the changed 4 MiB pieces to SeaweedFS. blockmaster decides which machine may write each disk." width="100%">
+  <img src="docs/assets/seaweed-block-mode-checkpointed-light.svg" alt="Checkpointed local block. The guest writes over NVMe/TCP or iSCSI to blockvolume on the same host, which completes write and fsync on its local write-ahead log. In the background, checkpoints send the changed 4 MiB chunks to SeaweedFS, which also holds the HEAD records. blockmaster issues epochs and leases to blockvolume." width="100%">
 </picture>
 
-| Part | What it does | Where it runs |
+1. The guest writes; `blockvolume` puts the write in its write-ahead log on the local drive. `fsync` returns once
+   the data is on that drive.
+2. Later the write is copied into the volume's extent, also local.
+3. At each save (a checkpoint), `blockvolume` uploads every 4 MiB chunk that changed since the previous save to
+   SeaweedFS, then records the new save in the filer.
+4. A named save is a snapshot. Snapshots share the chunks they have in common.
+5. A restore makes a new volume from a snapshot. It serves at once and fetches each chunk the first time it is read.
+   A move starts the volume on another machine from its last save.
+
+If the machine is lost, the writes since the last save are lost with it; everything up to that save is in SeaweedFS.
+
+### How a write flows in the replicated mode
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seaweed-block-mode-replicated-dark.svg">
+  <img src="docs/assets/seaweed-block-mode-replicated-light.svg" alt="Replicated network block. The guest writes over NVMe/TCP or iSCSI to the primary blockvolume on its host. The primary sends every write to replica blockvolumes on other hosts; with sync-quorum or sync-all, fsync completes once a quorum or every replica has it. blockmaster issues epochs, decides failover and names the new primary. No SeaweedFS is involved." width="100%">
+</picture>
+
+1. The guest writes to the primary `blockvolume` on its own machine.
+2. The primary sends every write to the replica `blockvolume`s on other machines. Each keeps its own local copy.
+3. When `fsync` returns depends on the volume's setting: with `sync-quorum` or `sync-all`, once a quorum or every
+   replica has the data; with the default `best-effort`, after each replica answers, even if every replica failed.
+4. If the primary's machine is lost, `blockmaster` can fail a `sync-quorum` or `sync-all` volume over to a replica
+   (with a cluster spec and its lifecycle loop turned on; it is off by default). The operator then starts the guest
+   on the new primary's machine.
+
+The two modes cannot be combined on one volume in v1.1.x.
+
+## Features
+
+| | Local, checkpointed | Network-native, replicated |
 |---|---|---|
-| `blockvolume` | Serves one disk. | On the machine that uses the disk; one process per disk |
-| `blockmaster` | Decides which machine may write each disk. | One per cluster |
-| SeaweedFS | Stores the saved pieces of every disk. | Your SeaweedFS cluster |
-| `sw-block` | The command-line tool: start, stop, save, snapshot, restore and move disks. | Wherever you work |
+| Status in v1.1.x | Supported (Beta) | Preview, with [known limits](docs/releases/replicated-volumes-preview.md) |
+| Where the data lives | The local drive, saved to SeaweedFS | A primary and replicas on other machines |
+| What crosses the network | The changed 4 MiB chunks, at each save | Every write |
+| When `fsync` returns | When the data is on the local drive | Per volume: `sync-quorum`, `sync-all` or `best-effort` |
+| Snapshots, restore, planned moves | Yes | Not yet |
+| After a machine is lost | An operator moves the volume elsewhere, from its last save | Automatic failover for `sync-quorum` and `sync-all`, when enabled |
 
-`blockvolume` is an ordinary program, not a kernel driver. The machine's own NVMe/TCP or iSCSI client connects to
-it over the loopback network and shows the disk as a normal device, such as `/dev/nvme1n1`. A VM or container then
-uses that device like any other disk, and needs no special driver.
+Common to both: NVMe/TCP and iSCSI, and one writer per volume enforced by `blockmaster`. Local volumes go up to
+1 TiB. A Kubernetes CSI driver is in alpha.
 
-Only one machine may write a disk at a time. `blockmaster` gives one machine a time-limited permission for each
-disk; when a disk moves, the new machine gets a newer permission and the old one is refused.
+Saves in the local mode happen when you ask (`sw-block ops chunk cut`), when you stop a volume with
+`sw-block volume stop`, once a day with the default daily snapshot, and on a timer if you turn one on (every 5
+minutes or more; off by default). An agent should save at its task boundaries.
 
-A write goes to a write-ahead log (WAL) on the local drive. When the program calls `fsync`, the call returns once
-the data is on that local drive.
+## Quick run: what starts and how it works
 
-A save (internally, a checkpoint) uploads to SeaweedFS every 4 MiB piece of the disk that changed since the previous
-save. Saves happen when you run `sw-block volume stop`, when you ask for one, and once a day with the default daily
-snapshot. A timer for regular saves (every 5 minutes or more) exists but is off by default.
+This trial runs the local mode on one Linux machine, over NVMe/TCP, with every part on the loopback network. Use a
+machine you can throw away. You need `curl`, `nvme-cli`, `sudo` and two terminals.
 
-If a machine is lost, an operator starts its disks on another machine from their last save. The disk serves at
-once and fetches each piece from SeaweedFS the first time it is read. Writes made after the last save are lost,
-so save at the points that matter, for example when an agent finishes a task.
-
-A restore makes a new disk from a snapshot. Snapshots share the pieces they have in
-common, so each one costs little extra space.
-
-## Try it, step by step
-
-This trial runs everything on one Linux machine, over NVMe/TCP. Use a machine you can throw away, and keep no data
-you care about on it. You need `curl`, `nvme-cli`, `sudo`, and two terminals.
-
-The trial's commands and their output below were run as written on <DATE>, with release <TAG> (<COMMIT>), on
-<MACHINE>.
+The commands and output below were run as written on <DATE>, with release <TAG> (<COMMIT>), on <MACHINE>.
 
 **1. Load the NVMe/TCP module.**
 
@@ -80,14 +121,14 @@ The trial's commands and their output below were run as written on <DATE>, with 
 sudo modprobe nvme-tcp
 ```
 
-Expect: no output. If the module is missing (common on Ubuntu cloud images), install it first:
+No output means it worked. If the module is missing (common on Ubuntu cloud images):
 `sudo apt install linux-modules-extra-$(uname -r)`.
 
 **2. Download SeaweedFS and Seaweed Block.**
 
 ```bash
 curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/4.53/linux_amd64.tar.gz
-tar -xzf linux_amd64.tar.gz                  # gives one binary: ./weed
+tar -xzf linux_amd64.tar.gz                  # one binary: ./weed
 
 TAG=v1.1.3
 curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/sw-block-$TAG-linux-amd64.tar.gz
@@ -96,45 +137,44 @@ sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.t
 ./blockvolume --version
 ```
 
-Expect: `sha256sum` prints `OK` for the archive, and `--version` prints the release's commit. The Seaweed Block
-archive holds `sw-block`, `blockmaster` and `blockvolume`.
+`sha256sum` prints `OK` for the archive, and `--version` prints the release's commit. The archive holds
+`sw-block`, `blockmaster` and `blockvolume`.
 
-**3. Start everything (terminal 1).**
+**3. Start the components (terminal 1).**
 
 ```bash
 ./sw-block mini --dir ./swb-mini --weed ./weed
 ```
 
-This starts the parts described above, all on this machine:
-- `weed mini`, a SeaweedFS in one process, where saves go;
-- `blockmaster`;
-- one `blockvolume`, serving a 256 MiB disk named `v1`.
+`mini` starts, on this machine:
 
-`mini` stays in the foreground; leave it running and use terminal 2 for the next steps. It needs 13 free ports on
-the loopback address. It prints every command before it runs it, and each process logs to `./swb-mini/<name>.log`.
-When it is ready it prints the commands you need next: the `nvme connect` command for `v1`, the `nvme disconnect`
-command for step 7, a snapshot command for step 6, and status and check commands. It never runs `sudo` itself.
+| Component | Its job in the trial | Talks to |
+|---|---|---|
+| `weed mini` | A one-process SeaweedFS (master, volume server and filer), where saves go | `blockvolume` and `blockmaster` |
+| `blockmaster` | Gives `v1`'s writer its permission and reads the save records from the filer | `blockvolume`, the filer, `sw-block` |
+| `blockvolume` | Serves `v1`, a 256 MiB volume, over NVMe/TCP on loopback | your NVMe client, `blockmaster`, SeaweedFS |
 
-When it is ready, the end of its output looks like this (from the run named above, trimmed):
+It stays in the foreground; use terminal 2 for the next steps. It needs 13 free loopback ports, prints every command
+before it runs it, and logs each process to `./swb-mini/<name>.log`. It never runs `sudo` itself. When it is ready
+it prints what you need next: the `nvme connect` and `nvme disconnect` commands for `v1`, a snapshot command, and
+status and check commands. The end of its output:
 
 ```text
-<PASTE mini's real closing output here: the ready line, the nvme connect and disconnect commands, the snapshot,
-status and check commands>
+<PASTE mini's real closing output here>
 ```
 
-To run it again on the same directory, add `--reuse`; or use a new `--dir`.
+To start again on the same directory, add `--reuse`; or use a new `--dir`.
 
-**4. Attach the disk (terminal 2).** Run the `sudo nvme connect ...` command that `mini` printed, then list the
-NVMe devices:
+**4. Attach the volume (terminal 2).** Run the `sudo nvme connect ...` command that `mini` printed, then:
 
 ```bash
 sudo nvme list
 ```
 
-Expect: one new device whose model is `SeaweedFS V3 BlockVol`. Note its name, for example `/dev/nvme1n1`.
+A new device appears with the model `SeaweedFS V3 BlockVol`. Note its name, for example `/dev/nvme1n1`. Your
+machine's NVMe client is now talking to `blockvolume` over loopback.
 
-**5. Use it like any disk.** Set `DEV` to the device you noted in step 4. Check it twice: `mkfs` erases the device
-you give it.
+**5. Use it like any disk.** Set `DEV` to that device and check it twice: `mkfs` erases the device you give it.
 
 ```bash
 DEV=                                          # the new device from step 4, for example /dev/nvme1n1
@@ -144,12 +184,12 @@ echo hello | sudo tee /mnt/v1/hello.txt && sync
 cat /mnt/v1/hello.txt
 ```
 
-Expect: `mkfs.ext4` reports a new file system of about 256 MiB, and `cat` prints `hello`.
+`mkfs.ext4` makes a file system of about 256 MiB, and `cat` prints `hello`. The write went to `blockvolume`'s
+write-ahead log on this machine's drive.
 
-**6. Save it.** Run the snapshot command that `mini` printed. In this trial this is the only save: `mini` turns
-the daily snapshot off.
-
-Expect: a JSON result and exit status 0. The snapshot's pieces are now in the trial's SeaweedFS.
+**6. Save it.** Run the snapshot command that `mini` printed. It answers with JSON and exit status 0: the changed
+chunks of `v1` are now in the trial's SeaweedFS, under the snapshot's name. In this trial that is the only save;
+`mini` turns the daily snapshot off.
 
 **7. Stop and clean up.**
 
@@ -159,52 +199,36 @@ sudo nvme disconnect ...                      # the disconnect command that mini
 sudo nvme list                                # the device is gone
 ```
 
-Then press Ctrl-C in terminal 1; `mini` stops its processes. To remove the trial:
-`rm -rf ./swb-mini && sudo rmdir /mnt/v1`.
+Press Ctrl-C in terminal 1; `mini` stops its processes. To remove the trial: `rm -rf ./swb-mini && sudo rmdir /mnt/v1`.
 
-Restoring into a new disk, iSCSI instead of NVMe/TCP, a second machine and a real deployment are covered in the
-[standalone deployment](docs/standalone-deployment.md) guide (services run directly on Linux hosts) and the
-[operations manual](docs/operations-manual.md).
+`mini` runs the local mode only. Restoring into a new volume, iSCSI, a second machine and a real deployment are in
+the [standalone deployment](docs/standalone-deployment.md) guide and the [operations manual](docs/operations-manual.md).
+The replicated mode needs a machine per replica; see the [replicated volumes preview](docs/releases/replicated-volumes-preview.md).
 
-## Is it right for you?
+## Status and limits
 
-**How large can a disk be?** Up to 1 TiB. The on-disk format ends at 16 TiB, and nothing above 1 TiB
-is supported or tested. For a large data set, use several disks.
+v1.1.x is a Beta: a test release, with no production service levels.
 
-**Can programs on other machines use a disk over iSCSI or NVMe/TCP?** Not in a standalone setup: the program must
-run on the disk's machine. The Kubernetes driver (alpha) can serve a disk to a pod on another node when its chart
-enables an external iSCSI target (with CHAP) or an external NVMe/TCP target; both are off by default.
-
-**What should a deployment look like today?** One disk per consumer, on the consumer's machine, up to 1 TiB each.
-Save at the points that matter (task boundaries, `sw-block volume stop`). Run SeaweedFS with replication across
-machines that do not lose power together, and make sure it keeps acknowledged writes across a power loss.
-
-**Is there high availability?** Not in the checkpointed mode: if a machine is lost, an operator restarts its disks elsewhere from the last save. A second mode, replicated volumes,
-copies every write to other machines and can be configured to fail over automatically. It is a preview with
-[known limits](docs/releases/replicated-volumes-preview.md); do not use it for data you cannot lose.
-
-**How much local storage does a disk need?** Its full size, allocated as data is written, plus a 64 MiB
-write-ahead log (WAL). There is no separate cache: the local copy is the disk.
-
-**How fast is it?** In our lab, on agent-style work (`npm ci`, `git clone`, unpacking 100,000 files), the operations
-themselves ran at about local-disk speed; counting the final sync to disk, these three were 11 to 23 percent slower, and unpacking 5,000 small files took about 2.2 times as long. `fsync`-heavy work took 1.3 to
-1.5 times as long as on a local disk. Lab results on pre-release builds, not guarantees:
-[how they were measured](docs/workspace-measurements.md).
-
-**Is it ready for production?** Not yet. v1.1.x is a Beta, and no service levels are claimed.
-
-## Limits
-
-- Writes after the last save are lost if the machine is lost.
-- Disks up to 1 TiB.
-- In a standalone setup, the program using a disk must run on the disk's machine.
-- One `blockmaster` per cluster, without high availability.
-- Replicated volumes are a preview.
-- Saves are only as safe as your SeaweedFS
+Local mode:
+- Writes made after the last save are lost if the machine is lost. Save at the points that matter.
+- Saves are only as safe as your SeaweedFS: run it with replication across machines that do not lose power together
   ([details](docs/releases/v1.1.2.md#durability-depends-on-seaweedfs-keeping-acknowledged-writes)).
+- In a standalone setup the guest runs on the volume's machine. The Kubernetes driver (alpha) can serve a pod on
+  another node when its chart enables an external target.
+
+Replicated mode (preview):
+- No snapshots, restore or moves yet.
+- A replica that falls behind the retained log needs a manual re-add.
+- A primary cut off from `blockmaster` is not stopped by a lease, so it may serve stale reads and, under
+  `best-effort`, accept writes that are later lost.
+- After an automatic in-place rebuild, a replica can keep old data in blocks the primary has since zeroed, or briefly
+  hold a mix of old and new writes; nothing detects this, and a later failover to it serves that data.
+- Do not use replicated volumes for data you cannot lose.
+
+Both: one `blockmaster` per cluster, without high availability. Local volumes go up to 1 TiB.
 
 Everything each release supports: [capabilities](docs/releases/capabilities.md) and
-[release notes](docs/releases/README.md).
+[release notes](docs/releases/README.md). Use tagged releases only.
 
 ## Learn more
 
@@ -212,9 +236,10 @@ Everything each release supports: [capabilities](docs/releases/capabilities.md) 
 |---|---|
 | Deploy on real machines | [Standalone deployment](docs/standalone-deployment.md), [operations manual](docs/operations-manual.md) |
 | Size a machine, choose how often to save, handle a lost machine | [Operator guide](docs/operator-guide.md) |
-| Move, revoke or delete disks | [Volume lifecycle](docs/volume-lifecycle.md) |
+| Move, revoke or delete volumes | [Volume lifecycle](docs/volume-lifecycle.md) |
+| Run replicated volumes | [Replicated volumes preview](docs/releases/replicated-volumes-preview.md) |
 | Run on Kubernetes (alpha) | [Kubernetes quick start](docs/quickstart-kubernetes.md) |
-| Read the design | [Architecture](docs/architecture.md), [agent workspace design](docs/design/agent-workspace-design.md), [core design](docs/design/block-design.md) |
+| Read the design | [Agent workspace design](docs/design/agent-workspace-design.md), [core design](docs/design/block-design.md), [TLA+ specifications](docs/spec/README.md) |
 | Check the numbers | [Workspace measurements](docs/workspace-measurements.md) |
 
-License: Apache-2.0 ([LICENSE](LICENSE)).
+Seaweed Block builds on [SeaweedFS](https://github.com/seaweedfs/seaweedfs). License: Apache-2.0 ([LICENSE](LICENSE)).
