@@ -17,7 +17,12 @@
 # check refuses to start if any of them listens or a CI runner job is active
 # on the host, and is red if any listens at its end.
 #
-# Needs nvme-cli, curl, ss, sha256sum, passwordless sudo (connect,
+# It refuses to connect if a controller of mini's NQN already exists, and
+# writes only to the namespace of the controller its own connect created
+# (tcp, 127.0.0.1, mini's NVMe port); its cleanup disconnects only that
+# controller.
+#
+# Needs nvme-cli, curl, ss, python3, sha256sum, passwordless sudo (connect,
 # disconnect, nvme list, the device's read and write), Linux.
 # Exit 0 only if every step is green.
 set -uo pipefail
@@ -29,7 +34,7 @@ QS_STOP_WAIT="${QS_STOP_WAIT:-60}"
 # mini's default ports (cmd/sw-block/mini.go defaultMiniPorts).
 QS_PORTS="${QS_PORTS:-4420 8888 18888 9180 9201 9202 9203 9333 19333 9340 19340 12535 22535}"
 
-RED=0 MINI_PID="" CONNECTED_NQN="" V1_NQN="" WORK=""
+RED=0 MINI_PID="" OWN_CTRL="" V1_NQN="" WORK=""
 
 # --- report ---------------------------------------------------------------
 
@@ -101,12 +106,15 @@ printed_section() {
 
 # --- the host ---
 
-# listening PORTS... prints each of PORTS some socket listens on (TCP).
+# listening PORTS... prints each of PORTS some socket listens on (TCP). It
+# fails (2) if the listener table cannot be read: never an empty answer.
 listening() {
-	local p
+	local p out
 	for p in "$@"; do
-		ss -Hltn "sport = :$p" 2>/dev/null | grep -q . && printf '%s ' "$p"
+		out=$(ss -Hltn "sport = :$p" 2>&1) || return 2
+		[ -n "$out" ] && printf '%s ' "$p"
 	done
+	return 0
 }
 
 # runner_jobs prints the pids of active CI runner jobs (Runner.Worker).
@@ -117,19 +125,58 @@ runner_jobs() {
 	done
 }
 
-# device_for_nqn SYSROOT NQN prints /dev/nvmeXnY, the block device of the
-# namespace whose subsystem is NQN: the multipath head when the kernel
-# has one, never a hidden per-path node (nvmeXcYnZ).
-device_for_nqn() {
-	local b name
+# controllers_for_nqn SYSROOT NQN prints the kernel NVMe controllers
+# (nvmeX) whose subsystem is NQN, one per line.
+controllers_for_nqn() {
+	local c
+	for c in "$1"/class/nvme/nvme*; do
+		[ "$(cat "$c/subsysnqn" 2>/dev/null)" = "$2" ] && printf '%s\n' "${c##*/}"
+	done
+	return 0
+}
+
+# ctrl_is_ours SYSROOT CTRL PORT: CTRL is a tcp controller to 127.0.0.1 on
+# PORT, the loopback attachment mini printed.
+ctrl_is_ours() {
+	local d="$1/class/nvme/$2"
+	[ "$(cat "$d/transport" 2>/dev/null)" = tcp ] || return 1
+	case ",$(cat "$d/address" 2>/dev/null)," in *,traddr=127.0.0.1,*) ;; *) return 1 ;; esac
+	case ",$(cat "$d/address" 2>/dev/null)," in *,trsvcid=$3,*) ;; *) return 1 ;; esac
+}
+
+# device_for_ctrl SYSROOT CTRL prints /dev/nvmeXnY, the namespace reached
+# through controller CTRL: its multipath head (the subsystem holds CTRL) or,
+# without multipath, CTRL's own namespace; never a hidden per-path node
+# (nvmeXcYnZ).
+device_for_ctrl() {
+	local b name dev
 	for b in "$1"/block/nvme*; do
 		name=${b##*/}
 		[[ $name =~ ^nvme[0-9]+n[0-9]+$ ]] || continue
-		[ "$(cat "$b/device/subsysnqn" 2>/dev/null)" = "$2" ] || continue
-		printf '/dev/%s\n' "$name"
-		return 0
+		dev=$(readlink -f "$b/device") || continue
+		if [ "${dev##*/}" = "$2" ] || [ -e "$dev/$2" ]; then
+			printf '/dev/%s\n' "$name"
+			return 0
+		fi
 	done
 	return 1
+}
+
+# revision_of prints the 40-hex revision blockvolume --version prints
+# ("blockvolume revision=<sha> ..."), from its output on stdin.
+revision_of() {
+	sed -n 's/^blockvolume revision=\([0-9a-f]\{40\}\)\( .*\)\{0,1\}$/\1/p' | head -1
+}
+
+# snapshot_listed NAME: the JSON snapshot list on stdin holds a snapshot
+# named exactly NAME.
+snapshot_listed() {
+	python3 -c 'import json,sys; sys.exit(0 if any(s.get("name") == sys.argv[1] for s in json.load(sys.stdin)) else 1)' "$1"
+}
+
+# status_names VOL: the JSON status on stdin is volume VOL's.
+status_names() {
+	python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("VolumeID") == sys.argv[1] else 1)' "$1"
 }
 
 # tag_commit prints the commit a tag names from git ls-remote output on
@@ -140,18 +187,46 @@ tag_commit() {
 
 # --- cleanup --------------------------------------------------------------
 
+# settled: no controller this run created, and no process of the run, is
+# left. cleanup removes WORK only then.
+SETTLED=1
+
+# cleanup ends what an early stop left: it disconnects only the controller
+# the run's connect created, then stops mini's process group (SIGINT, then
+# SIGKILL), each bounded and checked afterwards.
 cleanup() {
-	if [ -n "$CONNECTED_NQN" ]; then
-		note "- cleanup: disconnecting $CONNECTED_NQN (the run stopped before its own disconnect)"
-		sudo nvme disconnect -n "$CONNECTED_NQN" >>"$OUT/steps/cleanup.out" 2>&1
+	local i c
+	for c in $OWN_CTRL; do
 		RED=1
+		note "- cleanup: disconnecting $c (created by this run's connect; the run stopped before its own disconnect)"
+		sudo nvme disconnect -d "$c" >>"$OUT/steps/cleanup.out" 2>&1
+		for i in $(seq 1 10); do [ -e "/sys/class/nvme/$c" ] || break; sleep 1; done
+		if [ -e "/sys/class/nvme/$c" ]; then SETTLED=0; note "- **RED** cleanup: $c still present"; fi
+	done
+	if [ -n "$MINI_PID" ]; then
+		if kill -0 "$MINI_PID" 2>/dev/null; then
+			RED=1
+			note "- cleanup: mini still running: SIGINT to its process group"
+			kill -INT -- "-$MINI_PID" 2>/dev/null
+			for i in $(seq 1 "$QS_STOP_WAIT"); do kill -0 "$MINI_PID" 2>/dev/null || break; sleep 1; done
+			if kill -0 "$MINI_PID" 2>/dev/null; then
+				note "- cleanup: SIGKILL to mini's process group"
+				kill -KILL -- "-$MINI_PID" 2>/dev/null
+			fi
+		fi
+		wait "$MINI_PID" 2>/dev/null
 	fi
-	if [ -n "$MINI_PID" ] && kill -0 "$MINI_PID" 2>/dev/null; then
-		note "- cleanup: mini still running, sending SIGINT then SIGKILL"
-		kill -INT "$MINI_PID" 2>/dev/null
-		sleep 10
-		kill -KILL "$MINI_PID" 2>/dev/null
-		RED=1
+	if [ -n "$WORK" ]; then
+		local left=""
+		for i in $(seq 1 10); do
+			left=$(children_left "$WORK")
+			[ -z "$left" ] && break
+			sleep 1
+		done
+		if [ -n "$left" ]; then
+			RED=1 SETTLED=0
+			note "- **RED** cleanup: processes of the run left: $left"
+		fi
 	fi
 }
 
@@ -228,10 +303,14 @@ run() {
 	note "- tag commit: ${commit:-unknown}"
 	if [ -z "$commit" ]; then
 		red "could not resolve the commit of seaweed-block/$TAG"
-	elif grep -q "${commit:0:9}" "$OUT/steps/readme-lines.out"; then
-		green "blockvolume --version prints the tag's commit (${commit:0:9})"
 	else
-		red "blockvolume --version does not print the tag's commit ${commit:0:9}"
+		local rev
+		rev=$(grep -v '^+' "$OUT/steps/readme-lines.out" | revision_of)
+		if [ "$rev" = "$commit" ]; then
+			green "blockvolume --version prints the tag's commit ($commit)"
+		else
+			red "blockvolume --version prints revision '${rev:-none}', the tag's commit is $commit"
+		fi
 	fi
 
 	local mini_line mini_out="$OUT/steps/mini.out"
@@ -270,21 +349,55 @@ run() {
 	done
 	[ -n "$connect" ] && [ -n "$disconnect" ] || return
 
-	step nvme-connect bash -c "$connect" || { red "the printed nvme connect failed"; return; }
 	V1_NQN=$(sed -n "s/^sudo nvme disconnect -n '\{0,1\}\([^']*\)'\{0,1\}$/\1/p" <<<"$disconnect")
 	[ -n "$V1_NQN" ] || { red "cannot read the NQN from the printed disconnect: $disconnect"; return; }
-	CONNECTED_NQN=$V1_NQN
-	local dev="" i
+	local port
+	port=$(sed -n 's/.* -s \([0-9][0-9]*\) .*/\1/p' <<<"$connect")
+	[ -n "$port" ] || { red "cannot read the NVMe port from the printed connect: $connect"; return; }
+	# mini's NQN is fixed: a controller of it from anything else (another
+	# target, an earlier run) would take this run's disconnect and writes.
+	local before
+	before=$(controllers_for_nqn /sys "$V1_NQN")
+	if [ -n "$before" ]; then
+		red "a controller of $V1_NQN exists before the connect ($(echo $before)): not connecting"
+		return
+	fi
+	step nvme-connect bash -c "$connect"
+	local crc=$?
+	# Whatever the connect answered, a controller it created is this run's.
+	# A failed connect may still leave a controller: settle a few seconds
+	# either way before reading what it created.
+	local after i
+	for i in $(seq 1 10); do
+		after=$(controllers_for_nqn /sys "$V1_NQN")
+		[ -n "$after" ] && [ $crc -eq 0 ] && break
+		[ $crc -ne 0 ] && [ "$i" -ge 3 ] && break
+		sleep 1
+	done
+	OWN_CTRL=$(echo $after)
+	if [ "$(wc -w <<<"$after")" -gt 1 ]; then
+		red "the connect left more than one controller of $V1_NQN: $OWN_CTRL"
+		return
+	fi
+	[ $crc -eq 0 ] || { red "the printed nvme connect failed (exit $crc)"; return; }
+	[ -n "$OWN_CTRL" ] || { red "the printed nvme connect created no controller of $V1_NQN"; return; }
+	if ctrl_is_ours /sys "$OWN_CTRL" "$port"; then
+		green "the connect created $OWN_CTRL: tcp to 127.0.0.1:$port"
+	else
+		red "$OWN_CTRL is not tcp to 127.0.0.1:$port: $(cat /sys/class/nvme/$OWN_CTRL/transport /sys/class/nvme/$OWN_CTRL/address 2>&1 | tr '\n' ' ')"
+		return
+	fi
+	local dev=""
 	for i in $(seq 1 30); do
-		dev=$(device_for_nqn /sys "$V1_NQN") && [ -b "$dev" ] && break
+		dev=$(device_for_ctrl /sys "$OWN_CTRL") && [ -b "$dev" ] && break
 		dev=""
 		sleep 1
 	done
 	step nvme-list sudo nvme list
 	if [ -n "$dev" ] && grep -q "$dev" "$OUT/steps/nvme-list.out"; then
-		green "sudo nvme list shows the disk ($dev)"
+		green "sudo nvme list shows the disk ($dev, through $OWN_CTRL)"
 	else
-		red "sudo nvme list does not show a device for $CONNECTED_NQN"
+		red "sudo nvme list does not show a device through $OWN_CTRL"
 	fi
 
 	# Never write to a path that is not a block device: dd would create a
@@ -301,7 +414,16 @@ run() {
 		rm -f "$OUT/pattern.bin" "$OUT/readback.bin"
 	fi
 
-	if [ -n "$status" ]; then step status bash -c "$status" && [ -s "$OUT/steps/status.out" ] && green "status answers" || red "the printed status command failed or answered nothing"; fi
+	if [ -n "$status" ]; then
+		local url code
+		url=$(sed -n "s/^curl -s '\{0,1\}\([^']*\)'\{0,1\}$/\1/p" <<<"$status")
+		code=$(curl -s -o /dev/null -w '%{http_code}' "$url")
+		if step status bash -c "$status" && [ "$code" = 200 ] && status_names v1 <"$OUT/steps/status.out"; then
+			green "status answers 200 with volume v1's status"
+		else
+			red "the printed status command: HTTP $code, or not volume v1's status (see steps/status.out)"
+		fi
+	fi
 	local c k=0
 	while IFS= read -r c; do
 		[ -n "$c" ] || continue
@@ -312,7 +434,7 @@ run() {
 		if step snapshot bash -c "$snap"; then green "the printed snapshot ran"; else red "the printed snapshot failed"; fi
 		local list
 		list=$(sed -n 2p <<<"$checks")
-		if [ -n "$list" ] && step snapshots-after bash -c "$list" && grep -q 'first' "$OUT/steps/snapshots-after.out"; then
+		if [ -n "$list" ] && step snapshots-after bash -c "$list" && snapshot_listed first <"$OUT/steps/snapshots-after.out"; then
 			green "the snapshot 'first' is listed"
 		else
 			red "the snapshot 'first' is not listed after the snapshot command"
@@ -322,7 +444,16 @@ run() {
 	# Stop, in the README's order: unmount v1 (nothing is mounted here),
 	# the printed disconnect, then Ctrl-C.
 	note "- nothing is mounted on $dev: the README's unmount step has nothing to do"
-	if step nvme-disconnect bash -c "$disconnect"; then CONNECTED_NQN=""; green "the printed disconnect ran"; else red "the printed disconnect failed"; fi
+	# The printed disconnect names the NQN; it may run only while the
+	# NQN's one controller is this run's.
+	after=$(controllers_for_nqn /sys "$V1_NQN")
+	if [ "$after" != "$OWN_CTRL" ]; then
+		red "controllers of $V1_NQN before the disconnect are '$(echo $after)', not this run's $OWN_CTRL alone: the cleanup disconnects $OWN_CTRL only"
+		return
+	fi
+	if step nvme-disconnect bash -c "$disconnect"; then green "the printed disconnect ran"; else red "the printed disconnect failed"; fi
+	for i in $(seq 1 10); do [ -e "/sys/class/nvme/$OWN_CTRL" ] || break; sleep 1; done
+	[ -e "/sys/class/nvme/$OWN_CTRL" ] || OWN_CTRL=""
 	kill -INT -- "-$MINI_PID" 2>/dev/null || kill -INT "$MINI_PID"
 	waited=0
 	while kill -0 "$MINI_PID" 2>/dev/null && [ $waited -lt "$QS_STOP_WAIT" ]; do
@@ -341,12 +472,17 @@ run() {
 	local left
 	left=$(children_left "$WORK")
 	if [ -z "$left" ]; then green "no process of the run is left"; else red "processes left: $left"; fi
-	left=$(listening $QS_PORTS)
-	if [ -z "$left" ]; then green "none of mini's ports listens at the end"; else red "ports still listening at the end: $left"; fi
-	if ls /sys/class/nvme/ 2>/dev/null | while read -r s; do [ "$(cat /sys/class/nvme/$s/subsysnqn 2>/dev/null)" = "$V1_NQN" ] && echo x; done | grep -q x; then
-		red "an nvme controller for v1 is still present"
+	if ! left=$(listening $QS_PORTS); then
+		red "cannot read the listener table at the end"
+	elif [ -z "$left" ]; then
+		green "none of mini's ports listens at the end"
 	else
-		green "no nvme controller for v1 is left"
+		red "ports still listening at the end: $left"
+	fi
+	if [ -n "$(controllers_for_nqn /sys "$V1_NQN")" ]; then
+		red "an nvme controller of $V1_NQN is still present"
+	else
+		green "no nvme controller of $V1_NQN is left"
 	fi
 }
 
@@ -354,9 +490,13 @@ finish() {
 	cleanup
 	note ""
 	if [ "$RED" = 0 ]; then note "## Verdict: GREEN"; else note "## Verdict: RED"; fi
-	if [ "$KEEP" = 0 ] && [ -n "$WORK" ] && [ -d "$WORK" ]; then
+	if [ -n "$WORK" ] && [ -d "$WORK" ]; then
 		cp "$WORK"/swb-mini/*.log "$OUT/steps/" 2>/dev/null
-		rm -rf "$WORK"
+		if [ "$SETTLED" = 0 ]; then
+			note "- work directory kept: the run did not settle ($WORK)"
+		elif [ "$KEEP" = 0 ]; then
+			rm -rf "$WORK"
+		fi
 	fi
 	(cd "$OUT" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)
 	printf 'report: %s/REPORT.md (%s)\n' "$OUT" "$([ "$RED" = 0 ] && echo GREEN || echo RED)"
@@ -389,7 +529,10 @@ main() {
 	# Refuse before anything starts: the host must be quiet on mini's ports
 	# and run no CI job.
 	local busy jobs
-	busy=$(listening $QS_PORTS)
+	if ! busy=$(listening $QS_PORTS); then
+		printf 'refused: cannot read the listener table (ss failed)\n' >&2
+		exit 3
+	fi
 	jobs=$(runner_jobs)
 	if [ -n "$busy" ] || [ -n "$jobs" ]; then
 		printf 'refused: ports listening: [%s] runner jobs: [%s]\n' "$busy" "$jobs" >&2

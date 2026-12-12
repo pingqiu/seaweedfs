@@ -72,15 +72,50 @@ check "a missing header prints nothing" "$(printed_after "$t/mini.out" "Restore:
 nqn=$(sed -n "s/^sudo nvme disconnect -n '\{0,1\}\([^']*\)'\{0,1\}$/\1/p" <<<"$(printed_after "$t/mini.out" "Before stopping mini")")
 check "nqn from the quoted disconnect" "$nqn" "nqn.2024-01.io.seaweedfs:v1 x"
 
-# The device of v1: the namespace head, not a hidden path node, and not
-# another subsystem's namespace.
-mkdir -p "$t/sys/block/nvme0n1/device" "$t/sys/block/nvme1c1n1/device" "$t/sys/block/nvme1n1/device"
-echo nqn.other >"$t/sys/block/nvme0n1/device/subsysnqn"
-echo nqn.v1 >"$t/sys/block/nvme1c1n1/device/subsysnqn"
-echo nqn.v1 >"$t/sys/block/nvme1n1/device/subsysnqn"
-check "device is the namespace head" "$(device_for_nqn "$t/sys" nqn.v1)" "/dev/nvme1n1"
-rm -r "$t/sys/block/nvme1n1"
-check "a path node alone is no device" "$(device_for_nqn "$t/sys" nqn.v1 || echo none)" "none"
+# Controllers of an NQN, which of them is the loopback attachment, and its
+# namespace: the multipath head, never a hidden path node or another
+# subsystem's namespace.
+sys=$t/sys
+mkdir -p "$sys/class/nvme" "$sys/devices/subsys1" "$sys/devices/subsys0" "$sys/devices/ctl"
+for c in nvme0 nvme1 nvme2; do mkdir -p "$sys/devices/ctl/$c"; ln -s "../../devices/ctl/$c" "$sys/class/nvme/$c"; done
+echo nqn.other >"$sys/devices/ctl/nvme0/subsysnqn"
+echo nqn.v1 >"$sys/devices/ctl/nvme1/subsysnqn"
+echo tcp >"$sys/devices/ctl/nvme1/transport"
+echo "traddr=127.0.0.1,trsvcid=4420,src_addr=127.0.0.1" >"$sys/devices/ctl/nvme1/address"
+echo nqn.v1 >"$sys/devices/ctl/nvme2/subsysnqn"
+echo tcp >"$sys/devices/ctl/nvme2/transport"
+echo "traddr=10.0.0.5,trsvcid=4420" >"$sys/devices/ctl/nvme2/address"
+check "controllers of the NQN" "$(controllers_for_nqn "$sys" nqn.v1 | tr '\n' ' ')" "nvme1 nvme2 "
+check "loopback controller is ours" "$(ctrl_is_ours "$sys" nvme1 4420 && echo ours)" "ours"
+check "another target is not ours" "$(ctrl_is_ours "$sys" nvme2 4420 || echo other)" "other"
+check "another port is not ours" "$(ctrl_is_ours "$sys" nvme1 4421 || echo other)" "other"
+ln -s ../ctl/nvme1 "$sys/devices/subsys1/nvme1"
+mkdir -p "$sys/block/nvme0n1" "$sys/block/nvme1c1n1" "$sys/block/nvme1n1"
+ln -s ../../devices/subsys0 "$sys/block/nvme0n1/device"
+ln -s ../../devices/ctl/nvme1 "$sys/block/nvme1c1n1/device"
+ln -s ../../devices/subsys1 "$sys/block/nvme1n1/device"
+check "device is the head holding our controller" "$(device_for_ctrl "$sys" nvme1)" "/dev/nvme1n1"
+check "no device through another controller" "$(device_for_ctrl "$sys" nvme2 || echo none)" "none"
+rm "$sys/block/nvme1n1/device"
+ln -s ../../devices/ctl/nvme1 "$sys/block/nvme1n1/device"
+check "without multipath: the controller's own namespace" "$(device_for_ctrl "$sys" nvme1)" "/dev/nvme1n1"
+rm -r "$sys/block/nvme1n1"
+check "a path node alone is no device" "$(device_for_ctrl "$sys" nvme1 || echo none)" "none"
+
+# The revision --version prints, whole; the snapshot list and the status,
+# as JSON.
+check "revision" "$(printf 'x\nblockvolume revision=2b1204e4a1ddc891604d50fbc4205e5cd0c47ad0 modified=false\n' | revision_of)" "2b1204e4a1ddc891604d50fbc4205e5cd0c47ad0"
+check "short revision is none" "$(printf 'blockvolume revision=2b1204e4a\n' | revision_of)" ""
+if command -v python3 >/dev/null; then
+	check "snapshot listed by exact name" "$(echo '[{"name":"first","root":"ab"}]' | snapshot_listed first && echo yes)" "yes"
+	check "a longer name is not it" "$(echo '[{"name":"first-2"}]' | snapshot_listed first || echo no)" "no"
+	check "an error text is not a list" "$(echo 'error: first not found' | snapshot_listed first 2>/dev/null || echo no)" "no"
+	check "status of v1" "$(echo '{"VolumeID":"v1","Healthy":true}' | status_names v1 && echo yes)" "yes"
+	check "status of another volume" "$(echo '{"VolumeID":"v2"}' | status_names v1 || echo no)" "no"
+	check "an error page is no status" "$(echo '404 page not found' | status_names v1 2>/dev/null || echo no)" "no"
+else
+	printf 'skip JSON checks: needs python3\n'
+fi
 
 # The tag's commit: the peeled line of an annotated tag, else its own.
 printf '8c7295073662f85f2f04771c46bb099f36833c15\trefs/tags/seaweed-block/v1.1.2\n2b1204e4a1ddc891604d50fbc4205e5cd0c47ad0\trefs/tags/seaweed-block/v1.1.2^{}\n' >"$t/lsr"
@@ -89,9 +124,11 @@ check "lightweight tag: its own" "$(head -1 "$t/lsr" | tag_commit)" "8c729507366
 
 # The check refuses to start while one of its ports listens, before it
 # creates anything but the report directory.
-if command -v ss >/dev/null && command -v python3 >/dev/null; then
+# READMEQS_TEST_NO_LISTENER=1 skips it where no listener may be opened.
+if [ "${READMEQS_TEST_NO_LISTENER:-0}" != 1 ] && command -v ss >/dev/null && command -v python3 >/dev/null; then
 	python3 -c 'import socket,sys,time; s=socket.socket(); s.bind(("127.0.0.1",0)); s.listen(); print(s.getsockname()[1], flush=True); time.sleep(30)' >"$t/port" &
 	lp=$!
+	trap 'kill "$lp" 2>/dev/null; wait "$lp" 2>/dev/null; rm -rf "$t"' EXIT
 	for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$t/port" ] && break; sleep 0.2; done
 	port=$(cat "$t/port")
 	QS_PORTS="$port" bash "$here/readme-quickstart-check.sh" --tag v1 --readme "$readme" --out "$t/out" --weed /bin/true >/dev/null 2>"$t/refused"
@@ -99,9 +136,21 @@ if command -v ss >/dev/null && command -v python3 >/dev/null; then
 	check "refusal names the port" "$(grep -c "ports listening: \[$port \]" "$t/refused")" "1"
 	check "no report on a refusal" "$([ -e "$t/out/REPORT.md" ] && echo report || echo none)" "none"
 	kill "$lp" 2>/dev/null
+	wait "$lp" 2>/dev/null
+	trap 'rm -rf "$t"' EXIT
 else
-	printf 'skip busy-port refusal: needs ss and python3\n'
+	printf 'skip busy-port refusal: needs ss and python3 (and a listener allowed)\n'
 fi
+
+# A listener table that cannot be read refuses the start: never an empty
+# answer (an ss that fails, first in PATH).
+mkdir -p "$t/badbin"
+printf '#!/bin/sh\necho "ss: netlink failure" >&2\nexit 2\n' >"$t/badbin/ss"
+chmod +x "$t/badbin/ss"
+check "listening fails when ss fails" "$(PATH="$t/badbin:$PATH" listening 4420 >/dev/null; echo $?)" "2"
+PATH="$t/badbin:$PATH" bash "$here/readme-quickstart-check.sh" --tag v1 --readme "$readme" --out "$t/out-ss" --weed /bin/true >/dev/null 2>"$t/ss-refused"
+check "ss failure refused (exit 3)" "$?" "3"
+check "refusal names ss" "$(grep -c 'cannot read the listener table' "$t/ss-refused")" "1"
 
 # Missing arguments: usage, exit 2.
 bash "$here/readme-quickstart-check.sh" --tag v1 >/dev/null 2>&1
