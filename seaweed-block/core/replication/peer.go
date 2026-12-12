@@ -158,6 +158,9 @@ type ReplicaPeer struct {
 	// rebuild with (InvalidateRebuildRefused), cleared when the peer turns
 	// Healthy; "" while no refusal stands.
 	rebuildRefused string
+	// rebuildRefusals counts InvalidateRebuildRefused calls: HealIfInSync
+	// drops a heal whose reconciliation began before the latest one.
+	rebuildRefusals uint64
 	// requireAttest: the peer counts toward write ACKs only while its
 	// barrier-reported store equals expected, the store the master recorded
 	// for it (set by the volume when a host attests).
@@ -828,9 +831,23 @@ func (p *ReplicaPeer) fence(ctx context.Context, lineage transport.RecoveryLinea
 // Healthy).
 // Owns: peer-state mutation under internal lock.
 func (p *ReplicaPeer) SetState(next ReplicaState) {
+	p.setState(next, nil)
+}
+
+// setState is SetState. With refusalsAtStart set, a move to Healthy is
+// dropped when a rebuild refusal was recorded after the caller read the
+// count: the refusal is newer than the caller's verdict.
+func (p *ReplicaPeer) setState(next ReplicaState, refusalsAtStart *uint64) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
+		return
+	}
+	if next == ReplicaHealthy && refusalsAtStart != nil && *refusalsAtStart != p.rebuildRefusals {
+		reason := p.rebuildRefused
+		p.mu.Unlock()
+		log.Printf("replication: peer %s heal dropped: its rebuild was refused (%s) after the heal began",
+			p.target.ReplicaID, reason)
 		return
 	}
 	prev := p.state
@@ -917,15 +934,16 @@ func (p *ReplicaPeer) setReconcile(fn func(ctx context.Context) (inSync, diverge
 func (p *ReplicaPeer) HealIfInSync(ctx context.Context, why string) bool {
 	p.mu.Lock()
 	fn := p.reconcile
+	refusals := p.rebuildRefusals
 	p.mu.Unlock()
 	if fn == nil {
-		p.SetState(ReplicaHealthy)
+		p.setState(ReplicaHealthy, &refusals)
 		return p.State() == ReplicaHealthy
 	}
 	inSync, diverged, reason := fn(ctx)
 	switch {
 	case inSync:
-		p.SetState(ReplicaHealthy)
+		p.setState(ReplicaHealthy, &refusals)
 	case diverged:
 		markDiverged(p, why+": "+reason)
 	default:
@@ -998,6 +1016,7 @@ func (p *ReplicaPeer) invalidate(reason string, rebuildRefused bool) {
 		// Never Healthy after this call: the state below is Degraded or the
 		// terminal NeedsRebuild, both under this lock.
 		p.rebuildRefused = reason
+		p.rebuildRefusals++
 	}
 	prev := p.state
 	// Invalidate goes through the same transition gate as SetState, so
