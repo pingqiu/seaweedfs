@@ -129,6 +129,9 @@ jobs:
           python3 -B .github/scripts/ci-load-test.py
           bash .github/scripts/record-go-test-test.sh
 
+      - name: Self-test the README quick start check
+        run: bash .github/scripts/readme-quickstart-check-test.sh
+
       - name: Docs-only pull request
         id: scope
         if: matrix.suite == 'process' && github.event_name == 'pull_request'
