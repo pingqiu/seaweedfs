@@ -154,6 +154,11 @@ type ReplicaPeer struct {
 	// cleared whenever the peer leaves Healthy: a store is attested only
 	// by a barrier it answered while counting toward write ACKs.
 	storeID storage.StoreID
+	// degrades counts the times the peer was moved to, or kept in, a state
+	// other than Healthy (Invalidate, SetState). A heal reads it before its
+	// reconcile and marks the peer Healthy only if it has not moved since
+	// (HealIfInSync), so a heal never overwrites a fact it did not see.
+	degrades uint64
 	// requireAttest: the peer counts toward write ACKs only while its
 	// barrier-reported store equals expected, the store the master recorded
 	// for it (set by the volume when a host attests).
@@ -822,12 +827,24 @@ func (p *ReplicaPeer) fence(ctx context.Context, lineage transport.RecoveryLinea
 // Healthy).
 // Owns: peer-state mutation under internal lock.
 func (p *ReplicaPeer) SetState(next ReplicaState) {
+	p.setState(next, nil)
+}
+
+// setState is SetState; with healSeen it is a heal's Healthy, applied only
+// if no degrade reached the peer since *healSeen was read (HealIfInSync).
+func (p *ReplicaPeer) setState(next ReplicaState, healSeen *uint64) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return
 	}
 	prev := p.state
+	if healSeen != nil && *healSeen != p.degrades {
+		p.mu.Unlock()
+		log.Printf("replication: peer %s heal dropped: the peer moved to %s while the heal reconciled",
+			p.target.ReplicaID, prev)
+		return
+	}
 	if !replicaStateTransitionAllowed(prev, next) {
 		p.mu.Unlock()
 		log.Printf("replication: peer %s rejected illegal state transition %s → %s",
@@ -837,6 +854,7 @@ func (p *ReplicaPeer) SetState(next ReplicaState) {
 	p.state = next
 	if next != ReplicaHealthy {
 		p.storeID = storage.StoreID{}
+		p.degrades++
 	}
 	onHealthy := p.onHealthy
 	p.mu.Unlock()
@@ -909,6 +927,7 @@ func (p *ReplicaPeer) setReconcile(fn func(ctx context.Context) (inSync, diverge
 func (p *ReplicaPeer) HealIfInSync(ctx context.Context, why string) bool {
 	p.mu.Lock()
 	fn := p.reconcile
+	seen := p.degrades
 	p.mu.Unlock()
 	if fn == nil {
 		p.SetState(ReplicaHealthy)
@@ -917,7 +936,9 @@ func (p *ReplicaPeer) HealIfInSync(ctx context.Context, why string) bool {
 	inSync, diverged, reason := fn(ctx)
 	switch {
 	case inSync:
-		p.SetState(ReplicaHealthy)
+		// The reconcile ran outside the lock: a degrade, a new session or
+		// a divergence since seen is newer than its verdict, and stands.
+		p.setState(ReplicaHealthy, &seen)
 	case diverged:
 		markDiverged(p, why+": "+reason)
 	default:
@@ -972,6 +993,7 @@ func (p *ReplicaPeer) Invalidate(reason string) {
 		p.mu.Unlock()
 		return
 	}
+	p.degrades++
 	prev := p.state
 	// Invalidate goes through the same transition gate as SetState, so
 	// it can never move a peer out of a terminal state (NeedsRebuild).
