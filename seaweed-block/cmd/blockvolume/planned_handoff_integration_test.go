@@ -842,24 +842,41 @@ type nvmeInitiator struct {
 
 func dialNVMe(t *testing.T, addr, subNQN string) *nvmeInitiator {
 	t.Helper()
+	c, err := dialNVMeErr(addr, subNQN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// dialNVMeErr connects the admin and IO queues, returning the first failure
+// (a probe that expects a refusal uses it; dialNVMe fails the test).
+func dialNVMeErr(addr, subNQN string) (*nvmeInitiator, error) {
 	c := &nvmeInitiator{}
 	cd := nvme.ConnectData{HostID: [16]byte{0x5e, 0xa1}, SubNQN: subNQN, HostNQN: "nqn.2026-11.io.seaweedfs:handoff-test"}
 	var cntlID uint16
 	for qid := uint32(0); qid <= 1; qid++ {
 		conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 		if err != nil {
-			t.Fatalf("nvme dial %s: %v", addr, err)
+			c.close()
+			return nil, fmt.Errorf("nvme dial %s: %v", addr, err)
 		}
 		_ = conn.SetDeadline(time.Now().Add(nvmeIODeadline))
 		r, w := nvme.NewReader(conn), nvme.NewWriter(conn)
 		if err := w.SendHeaderOnly(0x0, &nvme.ICRequest{PDUMaxR2T: 1}, 120); err != nil {
-			t.Fatalf("nvme ICReq: %v", err)
+			conn.Close()
+			c.close()
+			return nil, fmt.Errorf("nvme ICReq: %v", err)
 		}
 		if ch, err := r.Dequeue(); err != nil || ch.Type != 0x1 {
-			t.Fatalf("nvme ICResp: type %v err %v", ch, err)
+			conn.Close()
+			c.close()
+			return nil, fmt.Errorf("nvme ICResp: type %v err %v", ch, err)
 		}
 		if err := r.Receive(&nvme.ICResponse{}); err != nil {
-			t.Fatalf("nvme ICResp body: %v", err)
+			conn.Close()
+			c.close()
+			return nil, fmt.Errorf("nvme ICResp body: %v", err)
 		}
 		// The admin queue asks for a controller; the IO queue names it.
 		cd.CNTLID = 0xFFFF
@@ -871,11 +888,18 @@ func dialNVMe(t *testing.T, addr, subNQN string) *nvmeInitiator {
 		c.cid++
 		cmd := nvme.CapsuleCommand{OpCode: 0x7F, FCType: 0x01, CID: c.cid, D10: qid << 16}
 		if err := w.SendWithData(0x4, 0, &cmd, 64, buf); err != nil {
-			t.Fatalf("nvme Connect qid %d: %v", qid, err)
+			conn.Close()
+			c.close()
+			return nil, fmt.Errorf("nvme Connect qid %d: %v", qid, err)
 		}
-		resp := nvmeResponse(t, r)
-		if resp.Status != 0 {
-			t.Fatalf("nvme Connect qid %d status 0x%04x", qid, resp.Status)
+		resp, err := nvmeResponseErr(r)
+		if err == nil && resp.Status != 0 {
+			err = fmt.Errorf("nvme Connect qid %d status 0x%04x", qid, resp.Status)
+		}
+		if err != nil {
+			conn.Close()
+			c.close()
+			return nil, err
 		}
 		if qid == 0 {
 			c.admin, cntlID = conn, uint16(resp.DW0&0xFFFF)
@@ -883,20 +907,28 @@ func dialNVMe(t *testing.T, addr, subNQN string) *nvmeInitiator {
 			c.io, c.r, c.w = conn, r, w
 		}
 	}
-	return c
+	return c, nil
 }
 
 func nvmeResponse(t *testing.T, r *nvme.Reader) nvme.CapsuleResponse {
 	t.Helper()
-	ch, err := r.Dequeue()
-	if err != nil || ch.Type != 0x5 {
-		t.Fatalf("nvme response: type %v err %v", ch, err)
-	}
-	var resp nvme.CapsuleResponse
-	if err := r.Receive(&resp); err != nil {
-		t.Fatalf("nvme response body: %v", err)
+	resp, err := nvmeResponseErr(r)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return resp
+}
+
+func nvmeResponseErr(r *nvme.Reader) (nvme.CapsuleResponse, error) {
+	var resp nvme.CapsuleResponse
+	ch, err := r.Dequeue()
+	if err != nil || ch.Type != 0x5 {
+		return resp, fmt.Errorf("nvme response: type %v err %v", ch, err)
+	}
+	if err := r.Receive(&resp); err != nil {
+		return resp, fmt.Errorf("nvme response body: %v", err)
+	}
+	return resp, nil
 }
 
 func (c *nvmeInitiator) ioCmd(op uint8, lba uint64, blocks int) nvme.CapsuleCommand {
