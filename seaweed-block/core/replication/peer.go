@@ -159,6 +159,9 @@ type ReplicaPeer struct {
 	// reconcile and marks the peer Healthy only if it has not moved since
 	// (HealIfInSync), so a heal never overwrites a fact it did not see.
 	degrades uint64
+	// beforeHealCommit, nil in production, runs in HealIfInSync between the
+	// heal's verdict and its commit: tests land a newer fact there.
+	beforeHealCommit func()
 	// requireAttest: the peer counts toward write ACKs only while its
 	// barrier-reported store equals expected, the store the master recorded
 	// for it (set by the volume when a host attests).
@@ -913,6 +916,12 @@ func (p *ReplicaPeer) setOnHealthy(fn func()) {
 	p.mu.Unlock()
 }
 
+func (p *ReplicaPeer) setBeforeHealCommit(fn func()) {
+	p.mu.Lock()
+	p.beforeHealCommit = fn
+	p.mu.Unlock()
+}
+
 func (p *ReplicaPeer) setReconcile(fn func(ctx context.Context) (inSync, diverged bool, reason string)) {
 	p.mu.Lock()
 	p.reconcile = fn
@@ -928,14 +937,21 @@ func (p *ReplicaPeer) HealIfInSync(ctx context.Context, why string) bool {
 	p.mu.Lock()
 	fn := p.reconcile
 	seen := p.degrades
+	beforeCommit := p.beforeHealCommit
 	p.mu.Unlock()
 	if fn == nil {
+		if beforeCommit != nil {
+			beforeCommit()
+		}
 		p.SetState(ReplicaHealthy)
 		return p.State() == ReplicaHealthy
 	}
 	inSync, diverged, reason := fn(ctx)
 	switch {
 	case inSync:
+		if beforeCommit != nil {
+			beforeCommit()
+		}
 		// The reconcile ran outside the lock: a degrade, a new session or
 		// a divergence since seen is newer than its verdict, and stands.
 		p.setState(ReplicaHealthy, &seen)
