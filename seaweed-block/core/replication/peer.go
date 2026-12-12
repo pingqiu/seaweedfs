@@ -155,7 +155,7 @@ type ReplicaPeer struct {
 	// by a barrier it answered while counting toward write ACKs.
 	storeID storage.StoreID
 	// rebuildRefused is the typed reason the primary refuses this peer's
-	// rebuild with (MarkRebuildRefused), cleared when the peer turns
+	// rebuild with (InvalidateRebuildRefused), cleared when the peer turns
 	// Healthy; "" while no refusal stands.
 	rebuildRefused string
 	// requireAttest: the peer counts toward write ACKs only while its
@@ -961,18 +961,6 @@ func replicaStateTransitionAllowed(prev, next ReplicaState) bool {
 	return false
 }
 
-// MarkRebuildRefused records the typed reason the primary refuses this
-// peer's rebuild with, for Status. The peer's state is Invalidate's: a later
-// degraded reason keeps the refusal, and turning Healthy clears it.
-func (p *ReplicaPeer) MarkRebuildRefused(reason string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		return
-	}
-	p.rebuildRefused = reason
-}
-
 // Invalidate marks the peer Degraded and logs the reason. Healthy ↔
 // Degraded transitions happen on ship / barrier failure; the richer
 // transitions (CatchingUp, NeedsRebuild) flow through SetState.
@@ -987,10 +975,29 @@ func (p *ReplicaPeer) MarkRebuildRefused(reason string) {
 // Owns: peer-state mutation under internal lock.
 // Borrows: reason string — caller retains.
 func (p *ReplicaPeer) Invalidate(reason string) {
+	p.invalidate(reason, false)
+}
+
+// InvalidateRebuildRefused is Invalidate for a refused rebuild: under the
+// same lock it also records reason as the peer's RebuildRefused, so no
+// status shows the refusal's degradation without its reason, and a heal
+// cannot land between the two and leave a Healthy peer carrying it. A
+// NeedsRebuild peer keeps its state and records the reason. A later
+// degraded reason keeps it; turning Healthy clears it (SetState).
+func (p *ReplicaPeer) InvalidateRebuildRefused(reason string) {
+	p.invalidate(reason, true)
+}
+
+func (p *ReplicaPeer) invalidate(reason string, rebuildRefused bool) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return
+	}
+	if rebuildRefused {
+		// Never Healthy after this call: the state below is Degraded or the
+		// terminal NeedsRebuild, both under this lock.
+		p.rebuildRefused = reason
 	}
 	prev := p.state
 	// Invalidate goes through the same transition gate as SetState, so
