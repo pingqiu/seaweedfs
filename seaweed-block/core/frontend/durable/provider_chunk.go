@@ -1363,9 +1363,11 @@ func (k *kickedFirstCut) start(p *DurableProvider, ctx context.Context, volumeID
 	// The check above and the capture lock are two steps, and a cut queues
 	// for the lock: the capture gate rechecks under the lock, so an attempt
 	// that queued behind another one is refused instead of cutting again.
+	// The recheck also refuses an attempt that gets the lock only after the
+	// wait's deadline: the wait has ended then and the cleaning may run.
 	// Only a cut holding the capture lock moves the counters, so once the
 	// recheck passes it holds for the rest of this attempt's admissions.
-	attempts := first.attempts
+	attempts, deadline := first.attempts, first.deadline
 	var admitted atomic.Bool
 	cutCtx = context.WithValue(cutCtx, captureGuardKey{}, func() error {
 		if admitted.Load() {
@@ -1373,6 +1375,9 @@ func (k *kickedFirstCut) start(p *DurableProvider, ctx context.Context, volumeID
 		}
 		if cutAttempts(layer.Stats()) != attempts {
 			return errFirstCutAttempted
+		}
+		if !time.Now().Before(deadline) {
+			return errFirstCutLate
 		}
 		admitted.Store(true)
 		return nil
@@ -1389,6 +1394,10 @@ func (k *kickedFirstCut) start(p *DurableProvider, ctx context.Context, volumeID
 type captureGuardKey struct{}
 
 var errFirstCutAttempted = errors.New("durable: the first cut was already attempted")
+
+// errFirstCutLate refuses a kicked first cut that reaches the capture lock
+// only after the startup wait's deadline.
+var errFirstCutLate = errors.New("durable: the startup wait ended before the kicked first cut was admitted")
 
 // captureGuard runs the check a cut's context carries, if any. The capture
 // gate calls it with the capture lock held.

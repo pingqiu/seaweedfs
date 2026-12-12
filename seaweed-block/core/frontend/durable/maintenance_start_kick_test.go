@@ -475,7 +475,10 @@ func TestDirtyStartKickQueuedPastTheWaitIsRefused(t *testing.T) {
 		close(layer.release) // the queued attempt takes the capture lock now
 		synctest.Wait()
 		select {
-		case <-layer.refused:
+		case err := <-layer.refused:
+			if !errors.Is(err, errFirstCutLate) {
+				t.Errorf("refused with %v; want errFirstCutLate", err)
+			}
 		default:
 			t.Error("the kicked attempt was admitted after the startup wait ended")
 		}
