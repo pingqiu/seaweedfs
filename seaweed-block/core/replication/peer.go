@@ -189,6 +189,7 @@ type ReplicaPeerStatus struct {
 	SessionID       uint64 // the current recovery or shipping session; 0 when none
 	ProbeInFlight   bool   // a reachability probe of the peer is running
 	Closed          bool   // the peer handle was closed (it no longer ships)
+	RebuildRefused  string // the typed reason the primary refuses this peer's rebuild (legacy_rebuild_refused); "" when it does not
 }
 
 // NewReplicaPeer constructs a per-replica runtime handle and registers

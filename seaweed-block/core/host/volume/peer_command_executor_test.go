@@ -5,6 +5,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
 	"github.com/seaweedfs/seaweed-block/core/replication"
+	"github.com/seaweedfs/seaweed-block/core/transport"
 )
 
 // G5-5C Batch #7 PeerCommandExecutor tests:
@@ -58,6 +59,40 @@ func TestPeerCommandExecutor_PublishDegraded_DrivesInvalidate(t *testing.T) {
 
 	if got := peer.State(); got != replication.ReplicaDegraded {
 		t.Errorf("after PublishDegraded: peer state = %v, want Degraded", got)
+	}
+}
+
+// TestPeerCommandExecutor_RebuildRefusalShowsOnPeerStatus: the typed reason a
+// primary refuses a replica's rebuild with (legacy_rebuild_refused) reaches
+// the peer's status, which /status/peers serves. Another degraded reason
+// neither sets it nor hides it, and the peer turning healthy clears it.
+func TestPeerCommandExecutor_RebuildRefusalShowsOnPeerStatus(t *testing.T) {
+	peer := newPeerForRegistryTest(t, "r2", 1, 1)
+	exec := NewPeerCommandExecutor(peer)
+	const refused = transport.LegacyRebuildRefusedReason
+
+	exec.PublishDegraded("r2", "engine-decided degraded")
+	if got := peer.Status().RebuildRefused; got != "" {
+		t.Fatalf("another degraded reason set RebuildRefused = %q", got)
+	}
+
+	exec.PublishDegraded("r2", refused)
+	if got := peer.State(); got != replication.ReplicaDegraded {
+		t.Fatalf("after the refusal: peer state = %v, want Degraded", got)
+	}
+	if got := peer.Status().RebuildRefused; got != refused {
+		t.Fatalf("after the refusal: RebuildRefused = %q, want %q", got, refused)
+	}
+
+	peer.Invalidate("ship error: test")
+	exec.PublishDegraded("r2", "engine-decided degraded")
+	if got := peer.Status().RebuildRefused; got != refused {
+		t.Fatalf("a later degraded reason hid the refusal: RebuildRefused = %q", got)
+	}
+
+	exec.PublishHealthy("r2")
+	if got := peer.Status().RebuildRefused; got != "" {
+		t.Fatalf("after the peer turned healthy: RebuildRefused = %q, want empty", got)
 	}
 }
 
