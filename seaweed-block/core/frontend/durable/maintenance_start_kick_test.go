@@ -201,28 +201,38 @@ func TestDirtyStartKicksDuringAnAttemptStartNoSecondCut(t *testing.T) {
 }
 
 // A kick during the wait, after a cut started elsewhere ended without
-// moving the counters (refused), attempts the first cut then.
+// moving the counters (refused), attempts the first cut then. In a bubble:
+// synctest.Wait lets the first kick see the running cut before it ends.
 func TestDirtyStartKickDuringTheWaitAttemptsTheCut(t *testing.T) {
-	c := &countingPass{n: make(chan int, 8)}
-	p := &DurableProvider{cfg: ProviderConfig{ChunkMaintenanceInterval: time.Hour, ChunkMaintenance: c.run}}
-	layer := &kickStartLayer{}
-	layer.running.Store(true)
-	kick := make(chan struct{}, 1)
-	runStartLoop(t, p, layer, kick)
-	kickNow(kick)
-	time.Sleep(300 * time.Millisecond)
-	layer.running.Store(false) // ended without moving the counters
-	c.none(t, 300*time.Millisecond)
-	if n := layer.calls.Load(); n != 0 {
-		t.Fatalf("%d cut attempts before the second kick; want 0", n)
-	}
-	kickNow(kick)
-	if n := c.next(t, startKickBound); n != 1 {
-		t.Fatalf("pass %d; want 1", n)
-	}
-	if n := layer.calls.Load(); n != 1 {
-		t.Errorf("%d cut attempts; want 1", n)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		c := &countingPass{n: make(chan int, 8)}
+		p := &DurableProvider{cfg: ProviderConfig{ChunkMaintenanceInterval: time.Hour, ChunkMaintenance: c.run}}
+		layer := &kickStartLayer{}
+		layer.running.Store(true)
+		start := &maintenanceStart{attempts: cutAttempts(layer.Stats()), deadline: time.Now().Add(time.Hour)}
+		kick := make(chan struct{}, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start)
+		}()
+		defer func() { cancel(); <-done }()
+		kickNow(kick)
+		synctest.Wait()
+		layer.running.Store(false) // ended without moving the counters
+		c.none(t, 300*time.Millisecond)
+		if n := layer.calls.Load(); n != 0 {
+			t.Fatalf("%d cut attempts before the second kick; want 0", n)
+		}
+		kickNow(kick)
+		if n := c.next(t, startKickBound); n != 1 {
+			t.Fatalf("pass %d; want 1", n)
+		}
+		if n := layer.calls.Load(); n != 1 {
+			t.Errorf("%d cut attempts; want 1", n)
+		}
+	})
 }
 
 // With background capture on, the capture loop makes the first attempt: a
