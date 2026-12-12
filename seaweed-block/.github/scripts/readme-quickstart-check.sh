@@ -61,6 +61,7 @@ step() {
 # "## Quick start, explained" heading, without its fences.
 quickstart_block() {
 	awk '
+		{ sub(/\r$/, "") }
 		/^## / { insec = ($0 == "## Quick start, explained") }
 		insec && !inblk && /^```bash[ \t]*$/ { inblk = 1; next }
 		inblk && /^```[ \t]*$/ { exit }
@@ -114,6 +115,27 @@ runner_jobs() {
 	for p in /proc/[0-9]*; do
 		case "$(tr '\0' ' ' <"$p/cmdline" 2>/dev/null)" in *Runner.Worker*) printf '%s ' "${p#/proc/}" ;; esac
 	done
+}
+
+# device_for_nqn SYSROOT NQN prints /dev/nvmeXnY, the block device of the
+# namespace whose subsystem is NQN: the multipath head when the kernel
+# has one, never a hidden per-path node (nvmeXcYnZ).
+device_for_nqn() {
+	local b name
+	for b in "$1"/block/nvme*; do
+		name=${b##*/}
+		[[ $name =~ ^nvme[0-9]+n[0-9]+$ ]] || continue
+		[ "$(cat "$b/device/subsysnqn" 2>/dev/null)" = "$2" ] || continue
+		printf '/dev/%s\n' "$name"
+		return 0
+	done
+	return 1
+}
+
+# tag_commit prints the commit a tag names from git ls-remote output on
+# stdin: the peeled line (^{}) of an annotated tag, else the tag's own.
+tag_commit() {
+	awk '$2 ~ /\^\{\}$/ { peeled = $1 } { first = first ? first : $1 } END { print peeled ? peeled : first }'
 }
 
 # --- cleanup --------------------------------------------------------------
@@ -201,7 +223,7 @@ run() {
 	local commit
 	commit=$EXPECT_COMMIT
 	if [ -z "$commit" ]; then
-		commit=$(git ls-remote "$QS_REPO_URL" "refs/tags/seaweed-block/$TAG^{}" "refs/tags/seaweed-block/$TAG" 2>/dev/null | head -1 | cut -c1-40)
+		commit=$(git ls-remote "$QS_REPO_URL" "refs/tags/seaweed-block/$TAG" "refs/tags/seaweed-block/$TAG^{}" 2>/dev/null | tag_commit)
 	fi
 	note "- tag commit: ${commit:-unknown}"
 	if [ -z "$commit" ]; then
@@ -254,12 +276,8 @@ run() {
 	CONNECTED_NQN=$V1_NQN
 	local dev="" i
 	for i in $(seq 1 30); do
-		for s in /sys/class/nvme/nvme*; do
-			[ "$(cat "$s/subsysnqn" 2>/dev/null)" = "$CONNECTED_NQN" ] || continue
-			dev=$(ls -d "$s"/nvme*n1 2>/dev/null | head -1)
-			dev=${dev:+/dev/$(basename "$dev")}
-		done
-		[ -n "$dev" ] && [ -b "$dev" ] && break
+		dev=$(device_for_nqn /sys "$V1_NQN") && [ -b "$dev" ] && break
+		dev=""
 		sleep 1
 	done
 	step nvme-list sudo nvme list
@@ -269,7 +287,9 @@ run() {
 		red "sudo nvme list does not show a device for $CONNECTED_NQN"
 	fi
 
-	if [ -n "$dev" ]; then
+	# Never write to a path that is not a block device: dd would create a
+	# file there.
+	if [ -n "$dev" ] && [ -b "$dev" ]; then
 		head -c $((4 << 20)) /dev/urandom >"$OUT/pattern.bin"
 		if step write sudo dd if="$OUT/pattern.bin" of="$dev" bs=1M oflag=direct conv=fsync status=none &&
 			step read sudo dd if="$dev" of="$OUT/readback.bin" bs=1M count=4 iflag=direct status=none &&

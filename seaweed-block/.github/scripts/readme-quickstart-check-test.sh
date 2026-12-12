@@ -28,6 +28,10 @@ check "nothing else changed" "$(diff <(sed -e '1d' -e '$d' "$t/block") <(sed -e 
 printf 'TAG=v1\n./sw-block mini --weed /path/to/weed --bin /path/to/bin\n' >"$t/extra"
 check "another placeholder is refused" "$(substitute "$t/extra" v1 /w >/dev/null 2>&1 && echo ran || echo refused)" "refused"
 
+# A README with CRLF line ends gives the same block, without CRs.
+sed 's/$/\r/' "$readme" >"$t/crlf.md"
+check "CRLF README, same block" "$(quickstart_block "$t/crlf.md" | cmp -s - "$t/block" && echo same)" "same"
+
 # A README without the section gives no block.
 printf '# x\n\n## Other\n\n```bash\necho no\n```\n' >"$t/noqs.md"
 check "no section, no block" "$(quickstart_block "$t/noqs.md" | wc -c | tr -d ' ')" "0"
@@ -67,6 +71,21 @@ check "snapshot" "$(printed_after "$t/mini.out" "Snapshot (mini takes no schedul
 check "a missing header prints nothing" "$(printed_after "$t/mini.out" "Restore:")" ""
 nqn=$(sed -n "s/^sudo nvme disconnect -n '\{0,1\}\([^']*\)'\{0,1\}$/\1/p" <<<"$(printed_after "$t/mini.out" "Before stopping mini")")
 check "nqn from the quoted disconnect" "$nqn" "nqn.2024-01.io.seaweedfs:v1 x"
+
+# The device of v1: the namespace head, not a hidden path node, and not
+# another subsystem's namespace.
+mkdir -p "$t/sys/block/nvme0n1/device" "$t/sys/block/nvme1c1n1/device" "$t/sys/block/nvme1n1/device"
+echo nqn.other >"$t/sys/block/nvme0n1/device/subsysnqn"
+echo nqn.v1 >"$t/sys/block/nvme1c1n1/device/subsysnqn"
+echo nqn.v1 >"$t/sys/block/nvme1n1/device/subsysnqn"
+check "device is the namespace head" "$(device_for_nqn "$t/sys" nqn.v1)" "/dev/nvme1n1"
+rm -r "$t/sys/block/nvme1n1"
+check "a path node alone is no device" "$(device_for_nqn "$t/sys" nqn.v1 || echo none)" "none"
+
+# The tag's commit: the peeled line of an annotated tag, else its own.
+printf '8c7295073662f85f2f04771c46bb099f36833c15\trefs/tags/seaweed-block/v1.1.2\n2b1204e4a1ddc891604d50fbc4205e5cd0c47ad0\trefs/tags/seaweed-block/v1.1.2^{}\n' >"$t/lsr"
+check "annotated tag: the peeled commit" "$(tag_commit <"$t/lsr")" "2b1204e4a1ddc891604d50fbc4205e5cd0c47ad0"
+check "lightweight tag: its own" "$(head -1 "$t/lsr" | tag_commit)" "8c7295073662f85f2f04771c46bb099f36833c15"
 
 # The check refuses to start while one of its ports listens, before it
 # creates anything but the report directory.
