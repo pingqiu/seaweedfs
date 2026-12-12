@@ -835,24 +835,25 @@ func (p *ReplicaPeer) SetState(next ReplicaState) {
 
 // setState is SetState; with healSeen it is a heal's Healthy, applied only
 // if no degrade reached the peer since *healSeen was read (HealIfInSync).
-func (p *ReplicaPeer) setState(next ReplicaState, healSeen *uint64) {
+// It reports whether this call applied next.
+func (p *ReplicaPeer) setState(next ReplicaState, healSeen *uint64) bool {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		return
+		return false
 	}
 	prev := p.state
 	if healSeen != nil && *healSeen != p.degrades {
 		p.mu.Unlock()
 		log.Printf("replication: peer %s heal dropped: the peer moved to %s while the heal reconciled",
 			p.target.ReplicaID, prev)
-		return
+		return false
 	}
 	if !replicaStateTransitionAllowed(prev, next) {
 		p.mu.Unlock()
 		log.Printf("replication: peer %s rejected illegal state transition %s → %s",
 			p.target.ReplicaID, prev, next)
-		return
+		return false
 	}
 	p.state = next
 	if next != ReplicaHealthy {
@@ -865,6 +866,7 @@ func (p *ReplicaPeer) setState(next ReplicaState, healSeen *uint64) {
 	if prev != ReplicaHealthy && next == ReplicaHealthy && onHealthy != nil {
 		onHealthy()
 	}
+	return true
 }
 
 // AttestedStore is the store this peer counts toward write ACKs with: its
@@ -939,12 +941,13 @@ func (p *ReplicaPeer) HealIfInSync(ctx context.Context, why string) bool {
 	seen := p.degrades
 	beforeCommit := p.beforeHealCommit
 	p.mu.Unlock()
+	// Each commit is checked against seen, and the heal reports its own
+	// commit, not the peer's state: a later heal may have healed the peer.
 	if fn == nil {
 		if beforeCommit != nil {
 			beforeCommit()
 		}
-		p.SetState(ReplicaHealthy)
-		return p.State() == ReplicaHealthy
+		return p.setState(ReplicaHealthy, &seen)
 	}
 	inSync, diverged, reason := fn(ctx)
 	switch {
@@ -954,13 +957,13 @@ func (p *ReplicaPeer) HealIfInSync(ctx context.Context, why string) bool {
 		}
 		// The reconcile ran outside the lock: a degrade, a new session or
 		// a divergence since seen is newer than its verdict, and stands.
-		p.setState(ReplicaHealthy, &seen)
+		return p.setState(ReplicaHealthy, &seen)
 	case diverged:
 		markDiverged(p, why+": "+reason)
 	default:
 		p.Invalidate(why + ": not in sync: " + reason)
 	}
-	return p.State() == ReplicaHealthy
+	return false
 }
 
 // replicaStateTransitionAllowed is the table-driven transition gate.
