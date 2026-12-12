@@ -154,6 +154,10 @@ type ReplicaPeer struct {
 	// cleared whenever the peer leaves Healthy: a store is attested only
 	// by a barrier it answered while counting toward write ACKs.
 	storeID storage.StoreID
+	// rebuildRefused is the typed reason the primary refuses this peer's
+	// rebuild with (MarkRebuildRefused), cleared when the peer turns
+	// Healthy; "" while no refusal stands.
+	rebuildRefused string
 	// requireAttest: the peer counts toward write ACKs only while its
 	// barrier-reported store equals expected, the store the master recorded
 	// for it (set by the volume when a host attests).
@@ -570,6 +574,7 @@ func (p *ReplicaPeer) Status() ReplicaPeerStatus {
 		SessionID:       p.sessionID,
 		ProbeInFlight:   p.probeInFlight,
 		Closed:          p.closed,
+		RebuildRefused:  p.rebuildRefused,
 	}
 }
 
@@ -838,6 +843,8 @@ func (p *ReplicaPeer) SetState(next ReplicaState) {
 	p.state = next
 	if next != ReplicaHealthy {
 		p.storeID = storage.StoreID{}
+	} else {
+		p.rebuildRefused = ""
 	}
 	onHealthy := p.onHealthy
 	p.mu.Unlock()
@@ -952,6 +959,18 @@ func replicaStateTransitionAllowed(prev, next ReplicaState) bool {
 		return false // terminal
 	}
 	return false
+}
+
+// MarkRebuildRefused records the typed reason the primary refuses this
+// peer's rebuild with, for Status. The peer's state is Invalidate's: a later
+// degraded reason keeps the refusal, and turning Healthy clears it.
+func (p *ReplicaPeer) MarkRebuildRefused(reason string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
+	p.rebuildRefused = reason
 }
 
 // Invalidate marks the peer Degraded and logs the reason. Healthy ↔
