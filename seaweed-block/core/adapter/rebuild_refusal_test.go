@@ -72,6 +72,7 @@ func TestAdapter_RebuildRefusalOncePerNeed(t *testing.T) {
 	if sid := preparedSessionID(a); sid != 0 {
 		t.Fatalf("a refused rebuild prepared session %d; log=%v", sid, a.CommandLog())
 	}
+	waitPublished(t, exec, reason, 1)
 	if got := exec.degradedWith(reason); got != 1 {
 		t.Fatalf("refusal published %d times for one need, want 1", got)
 	}
@@ -100,9 +101,17 @@ func TestAdapter_RebuildRefusalOncePerNeed(t *testing.T) {
 	if sid := preparedSessionID(a); sid != 0 {
 		t.Fatalf("a refused rebuild prepared session %d after the new epoch", sid)
 	}
+	waitPublished(t, exec, reason, 2)
 	if got := exec.degradedWith(reason); got != 2 {
 		t.Fatalf("refusal published %d times across two needs, want 2", got)
 	}
+}
+
+// waitPublished waits for n refusal publications: a probe callback records the
+// refusal under the adapter lock and publishes it after releasing the lock.
+func waitPublished(t *testing.T, exec *refusingExecutor, reason string, n int) {
+	t.Helper()
+	waitFor(t, func() bool { return exec.degradedWith(reason) >= n }, "refusal publication")
 }
 
 func waitForProbes(t *testing.T, exec *refusingExecutor, n int) {
@@ -152,6 +161,7 @@ func TestAdapter_RebuildRefusalClearedOnRemoval(t *testing.T) {
 	assign := AssignmentInfo{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: "data", CtrlAddr: "ctrl"}
 	a.OnAssignment(assign)
 	a.OnProbeResult(behind)
+	waitPublished(t, exec, reason, 1)
 	if got := exec.degradedWith(reason); got != 1 {
 		t.Fatalf("first need: refusal published %d times, want 1", got)
 	}
@@ -161,6 +171,7 @@ func TestAdapter_RebuildRefusalClearedOnRemoval(t *testing.T) {
 	}
 	a.OnAssignment(assign)
 	a.OnProbeResult(behind)
+	waitPublished(t, exec, reason, 2)
 	if got := exec.degradedWith(reason); got != 2 {
 		t.Fatalf("need after re-add: refusal published %d times in all, want 2", got)
 	}
@@ -178,6 +189,7 @@ func TestAdapter_RebuildRefusalClearedInSync(t *testing.T) {
 	a := NewVolumeReplicaAdapter(exec)
 	a.OnAssignment(AssignmentInfo{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: "data", CtrlAddr: "ctrl"})
 	a.OnProbeResult(behind)
+	waitPublished(t, exec, reason, 1)
 	if got := exec.degradedWith(reason); got != 1 {
 		t.Fatalf("first need: refusal published %d times, want 1", got)
 	}
@@ -198,6 +210,7 @@ func TestAdapter_RebuildRefusalClearedInSync(t *testing.T) {
 	exec.mockExecutor.mu.Unlock()
 	behind.PrimaryTailLSN, behind.PrimaryHeadLSN = 40, 60
 	a.OnProbeResult(behind)
+	waitPublished(t, exec, reason, 2)
 	if got := exec.degradedWith(reason); got != 2 {
 		t.Fatalf("second need: refusal published %d times in all, want 2", got)
 	}
