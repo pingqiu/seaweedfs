@@ -1,6 +1,8 @@
 package volume
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
@@ -93,6 +95,90 @@ func TestPeerCommandExecutor_RebuildRefusalShowsOnPeerStatus(t *testing.T) {
 	exec.PublishHealthy("r2")
 	if got := peer.Status().RebuildRefused; got != "" {
 		t.Fatalf("after the peer turned healthy: RebuildRefused = %q, want empty", got)
+	}
+}
+
+// TestPeerCommandExecutor_RebuildRefusalRacesAHeal: a refusal published
+// while the peer heals concurrently (adapter commands run outside the
+// adapter's lock, and a recovery close heals too) lands state and reason
+// together. No status snapshot is Healthy with the reason or, in this test
+// where only the refusal degrades, Degraded without it; and a Healthy peer
+// at the end carries no reason. Run it with -race.
+func TestPeerCommandExecutor_RebuildRefusalRacesAHeal(t *testing.T) {
+	peer := newPeerForRegistryTest(t, "r2", 1, 1)
+	exec := NewPeerCommandExecutor(peer)
+	const refused = transport.LegacyRebuildRefusedReason
+	const rounds = 2000
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	bad := make(chan string, 1)
+	report := func(msg string) {
+		select {
+		case bad <- msg:
+		default:
+		}
+	}
+	wg.Add(1)
+	go func() { // the status reader
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			st := peer.Status()
+			switch {
+			case st.State == replication.ReplicaHealthy.String() && st.RebuildRefused != "":
+				report(fmt.Sprintf("a Healthy snapshot carries RebuildRefused=%q", st.RebuildRefused))
+			case st.State == replication.ReplicaDegraded.String() && st.RebuildRefused != refused:
+				report(fmt.Sprintf("a Degraded snapshot after the refusal has RebuildRefused=%q", st.RebuildRefused))
+			}
+		}
+	}()
+	var writers sync.WaitGroup
+	writers.Add(2)
+	go func() { // the refusal
+		defer writers.Done()
+		for i := 0; i < rounds; i++ {
+			exec.PublishDegraded("r2", refused)
+		}
+	}()
+	go func() { // a heal racing it
+		defer writers.Done()
+		for i := 0; i < rounds; i++ {
+			peer.SetState(replication.ReplicaHealthy)
+		}
+	}()
+	writers.Wait()
+	close(stop)
+	wg.Wait()
+	select {
+	case msg := <-bad:
+		t.Fatal(msg)
+	default:
+	}
+	st := peer.Status()
+	if st.State == replication.ReplicaHealthy.String() && st.RebuildRefused != "" {
+		t.Fatalf("the peer ended Healthy with RebuildRefused=%q", st.RebuildRefused)
+	}
+}
+
+// TestPeerCommandExecutor_RebuildRefusalKeepsNeedsRebuild: the refusal on a
+// peer in NeedsRebuild records its reason and keeps the terminal state.
+func TestPeerCommandExecutor_RebuildRefusalKeepsNeedsRebuild(t *testing.T) {
+	peer := newPeerForRegistryTest(t, "r2", 1, 1)
+	peer.Invalidate("test-induced degraded")
+	peer.SetState(replication.ReplicaNeedsRebuild)
+	if got := peer.State(); got != replication.ReplicaNeedsRebuild {
+		t.Fatalf("setup: peer state = %v, want NeedsRebuild", got)
+	}
+	exec := NewPeerCommandExecutor(peer)
+	exec.PublishDegraded("r2", transport.LegacyRebuildRefusedReason)
+	st := peer.Status()
+	if st.State != replication.ReplicaNeedsRebuild.String() || st.RebuildRefused != transport.LegacyRebuildRefusedReason {
+		t.Fatalf("after the refusal: state %q RebuildRefused %q, want NeedsRebuild with %q", st.State, st.RebuildRefused, transport.LegacyRebuildRefusedReason)
 	}
 }
 
