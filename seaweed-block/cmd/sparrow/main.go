@@ -287,6 +287,7 @@ func runValidationPass(state *ops.State, volumeID string, pubOpts ...authority.P
 	defer func() { dualLane2Cancel(); _ = dualLane2.Close(); <-dualLane2Done }()
 	exec3 := transport.NewBlockExecutorWithDualLane(primaryStore, replicaAddr2, dualLane2.Addr().String(),
 		recovery.NewPeerShipCoordinator(), recovery.ReplicaID("r1"))
+	defer exec3.Stop()
 	adpt3 := adapter.NewVolumeReplicaAdapter(exec3)
 	state.Update("rebuild", adpt3)
 

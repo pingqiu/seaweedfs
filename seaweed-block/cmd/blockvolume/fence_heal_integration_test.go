@@ -191,11 +191,12 @@ func fencingRoundHeal(t *testing.T, rejoin bool, recoveryMode string) {
 		// r3 missed B: its rejoin needs a rebuild, which r1 refuses. r1 keeps
 		// serving with r2, and r3 serves nothing.
 		legacyRejoinIsRefused(t, r1.d, "r1", r1.status, "r3", "[0-9]+")
-		epoch, ok := statusPrimaryEpoch(r1.status)
-		if !ok {
+		if _, ok := statusPrimaryEpoch(r1.status); !ok {
 			t.Fatal("r1 stopped serving as primary after refusing r3's rebuild")
 		}
-		waitPeersHealthyAt(t, r1.status, epoch, "r2")
+		waitRejoinConverged(t, r1.status, 2, func() string {
+			return "r2 log tail:\n" + r2.d.tail(40)
+		}, "r2")
 		c = dialNVMe(t, r1.nvme, plannedHandoffNQN)
 		got := c.read(t, 0, 8192)
 		c.close()
