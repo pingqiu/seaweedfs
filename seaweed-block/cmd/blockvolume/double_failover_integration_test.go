@@ -191,8 +191,11 @@ func runDoubleFailover(t *testing.T, recoveryMode string) {
 		// With P2 dead and r1 degraded, p3 is the only replica that can
 		// acknowledge, so under sync_quorum a write W must not be
 		// acknowledged within the host's I/O bound (nvmeIODeadline per
-		// command): an acknowledged W would be held by one replica. W is not
-		// acknowledged, so it is not required to read back.
+		// command): an acknowledged W would be held by one replica. The
+		// refusal must be p3's answer for want of a second replica (see
+		// quorumRefusal; it names r1 or the dead P2, whichever it meets
+		// first), not a transport failure. W is not acknowledged,
+		// so it is not required to read back.
 		c := dialNVMe(t, p3.nvme, plannedHandoffNQN)
 		werr := c.tryWrite(2, bytes.Repeat([]byte{0xc3}, 4096))
 		if werr == nil {
@@ -202,7 +205,14 @@ func runDoubleFailover(t *testing.T, recoveryMode string) {
 		if werr == nil {
 			t.Fatalf("write W was acknowledged on %s with %s degraded and P2 dead: one replica holds it under sync_quorum", p3.rid, p1.rid)
 		}
-		t.Logf("write W on %s was not acknowledged: %v", p3.rid, werr)
+		var witness string
+		for end := time.Now().Add(5 * time.Second); witness == "" && time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+			witness = strings.TrimRight(p3.d.line("replication fan-out failed lba=2 "), "\r")
+		}
+		if err := quorumRefusal(werr, witness, 2, p1.rid, p2.rid); err != nil {
+			t.Fatalf("write W on %s: %v", p3.rid, err)
+		}
+		t.Logf("write W on %s was refused: %v; %s", p3.rid, werr, witness)
 		// Reads continue after the refused write.
 		readBack(p3, acked, "blocks A and B after the refused write")
 		return
