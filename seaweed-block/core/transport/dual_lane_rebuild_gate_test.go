@@ -184,6 +184,9 @@ func TestDualLaneRebuildClearsZeroedBlock(t *testing.T) {
 		t.Run(map[bool]string{false: "X in the WAL", true: "X in the extent"}[flushed], func(t *testing.T) {
 			const x = uint32(5)
 			replica := gateStore(t, "replica")
+			if !flushed {
+				replica.DisableAutoFlushForRecoveryTest()
+			}
 			xl, err := replica.Write(x, gateFill(0x77))
 			if err != nil {
 				t.Fatal(err)
