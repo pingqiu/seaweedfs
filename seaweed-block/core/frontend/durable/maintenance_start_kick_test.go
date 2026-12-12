@@ -443,6 +443,48 @@ func TestDirtyStartKickQueuedBehindAnotherCutIsRefused(t *testing.T) {
 	}
 }
 
+// A kick inside the startup wait whose attempt queues for the capture lock
+// until after the wait's deadline: the wait ends and the cleaning runs, so
+// the attempt is refused under the lock instead of cutting after it.
+func TestDirtyStartKickQueuedPastTheWaitIsRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var passes atomic.Int32
+		p := &DurableProvider{cfg: ProviderConfig{ChunkMaintenanceInterval: time.Hour, ChunkMaintenance: func(context.Context, string) error { passes.Add(1); return nil }}}
+		layer := &queuedKickLayer{queued: make(chan struct{}), release: make(chan struct{}), refused: make(chan error, 1)}
+		start := &maintenanceStart{attempts: cutAttempts(layer.Stats()), deadline: time.Now().Add(30 * time.Minute)}
+		kick := make(chan struct{}, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start)
+		}()
+		defer func() { cancel(); <-done }()
+		kickNow(kick)
+		synctest.Wait()
+		select {
+		case <-layer.queued:
+		default:
+			t.Fatal("the kick started no cut attempt")
+		}
+		time.Sleep(30*time.Minute + time.Second) // the wait ends at its deadline
+		synctest.Wait()
+		if n := passes.Load(); n != 1 {
+			t.Fatalf("%d passes after the wait's deadline; want 1", n)
+		}
+		close(layer.release) // the queued attempt takes the capture lock now
+		synctest.Wait()
+		select {
+		case <-layer.refused:
+		default:
+			t.Error("the kicked attempt was admitted after the startup wait ended")
+		}
+		if n := layer.counted.Load(); n != 0 {
+			t.Errorf("the kicked attempt cut after the wait ended and the cleaning ran (%d)", n)
+		}
+	})
+}
+
 // manyAdmitsLayer runs the capture guard once per chunk admission, as a
 // cut's copy does, and counts the Stats reads made during the cut.
 type manyAdmitsLayer struct {
